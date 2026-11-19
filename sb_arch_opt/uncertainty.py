@@ -486,12 +486,12 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
 
     def __init__(self, init_degree: int = 1, threshold: float = 0.95,
                  n_metamodel_samples: int = 10000, hyperbolic_trunc: bool = False, max_degree: int=30,
-                 max_size: Optional[float] = 1e5, q_early_stop: bool = True, **kwargs):
+                 cap_ratio: Optional[float] = 10, q_early_stop: bool = True, **kwargs):
         self.init_degree = init_degree
         self.threshold = threshold
         self.n_metamodel_samples = n_metamodel_samples
         self.hyperbolic_trunc = hyperbolic_trunc
-        self.max_size = max_size
+        self.cap_ratio = cap_ratio
         self.q_early_stop = q_early_stop
         self.max_degree = max_degree
 
@@ -542,6 +542,8 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                                               polynomials=polynomials)
             algorithm.run()
             result = algorithm.getResult()
+            if x_train.getSize() < 2 * result.getIndices().getSize():
+                return -np.inf, None
             history = result.getErrorHistory()
             q2 = 1.0 - min(history) if len(history) > 0 else -np.inf
             return (q2 if np.isfinite(q2) else -np.inf), result
@@ -576,7 +578,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         # Helpers
         polynomials = PolynomialChaos.make_polynomials(param_space.joint_dist)
         q_values = np.sort(np.asarray(self.q_norms, dtype=float))
-        max_size = np.inf if self.max_size is None else self.max_size
+        max_size = np.inf if self.cap_ratio is None else self.cap_ratio * n_samples
         sizes = {}
 
         def size_of(p, q):
@@ -609,15 +611,17 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                 # q loop
                 for q in q_values:
                     size = size_of(degree, q)
-                    # Candidate basis too large
-                    if size > max_size:
+                    # Candidate basis too large or same as the one in previous iteration
+                    if size > max_size or prev_size == size:
                         break
 
                     q2, result = self._fit(param_space, x_train, y_obj, degree, q, polynomials)
+                    # print(f"Obj: {j}, max size: {cap_ratio}, size: {size}, active_terms: {len(result.getIndices()) if result is not None else "FIT FAILED"}, degree: {degree}, q: {q}")
                     q_hist.append(q2)
 
                     best_q2_p = max(best_q2_p, q2)
                     if q2 > best_q2:
+                        prev_size = size
                         best_q2 = q2
                         chaos_results[j], degrees[j], qs[j] = result, degree, q
                     if best_q2 >= self.threshold:
