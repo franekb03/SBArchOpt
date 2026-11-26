@@ -435,7 +435,7 @@ class PolynomialChaos(UQMethod):
 
         results = np.asarray(results, dtype=float)
         input_sample = ot.Sample(self.get_samples(param_space))
-        metamodel_input = ot.Sample(self.get_samples(param_space, self.n_evaluations))
+        metamodel_input = ot.Sample(self.get_samples(param_space, self.n_metamodel_samples))
 
         outputs = []
         for i_out in range(results.shape[1]):
@@ -479,6 +479,11 @@ class AdaptiveUQMethod(UQMethod):
     def _draw_samples(param_space: StochasticParameterSpace, n_evaluations: int) -> np.ndarray:
         sequence = ot.SobolSequence(param_space.n_parameters)
         return param_space.get_samples_from_qmc(sequence, n_evaluations)
+
+    def get_val_samples(self, param_space: StochasticParameterSpace, n_evaluations: int):
+        if self.seed is not None:
+            ot.RandomGenerator.SetSeed(self.seed)
+        return param_space.get_lhs_samples(n_evaluations)
 
 
 class AdaptivePolynomialChaos(AdaptiveUQMethod):
@@ -660,7 +665,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         if param_space is None or chaos_results is None:
             raise ValueError('param_space and results are required')
 
-        metamodel_input = self.get_samples(param_space, self.n_metamodel_samples)
+        metamodel_input = self.get_val_samples(param_space, self.n_metamodel_samples)
 
         outputs = []
         for result in chaos_results:
