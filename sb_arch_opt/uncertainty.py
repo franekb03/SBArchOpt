@@ -328,10 +328,7 @@ class UQMethod:
         if n_evaluations <= 0:
             raise ValueError('n_evaluations must be positive')
 
-        # Reseed before every draw so the same realizations are reproduced across calls (common random numbers);
-        # leave the generator alone when seed is None so repeated calls draw new samples.
-        if self.seed is not None:
-            ot.RandomGenerator.SetSeed(self.seed)
+        ot.RandomGenerator.SetSeed(self.seed)
         return self._draw_samples(param_space, n_evaluations)
 
     @staticmethod
