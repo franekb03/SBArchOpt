@@ -621,7 +621,6 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                         break
 
                     q2, result = self._fit(param_space, x_train, y_obj, degree, q, polynomials)
-                    # print(f"Obj: {j}, max size: {cap_ratio}, size: {size}, active_terms: {len(result.getIndices()) if result is not None else "FIT FAILED"}, degree: {degree}, q: {q}")
                     q_hist.append(q2)
 
                     best_q2_p = max(best_q2_p, q2)
