@@ -80,12 +80,20 @@ class StochasticArchOptProblem(ArchOptProblemBase):
     A failed evaluation (NaN) in any realization fails the whole design point: `scalarize` returns NaN,
     which is how SBArchOpt treats hidden-constraint violations elsewhere.
 
-    After each evaluation the fitted response distributions are stored in the pymoo output dictionary as
-    `StochasticOutput` objects, in `out['f_stochastic']`, `out['g_stochastic']` and `out['h_stochastic'].
-    For polynomial chaos each output also carries the fitted expansion (`method_results`), from which Sobol
-    indices can be obtained. If the output turns out to be deterministic after evaluation, a float is stored instead of a
-    'StochasticOutput' object.
+    After each evaluation the training R2 of the surrogate fitted to each response is stored in the pymoo output
+    dictionary, laid out like F, G and H: `out['F_R2']` (n x n_obj), `out['G_R2']` (n x n_ieq_constr, if there are
+    inequality constraints) and `out['H_R2']` (n x n_eq_constr, if there are equality constraints). pymoo copies these
+    to the population, so they are available as `pop.get('F_R2')` etc. The value is NaN when the UQ method trains no
+    surrogate (Monte Carlo) or the design point failed, and 1.0 for a response that does not vary.
+
+    With `keep_stochastic_outputs=True` the fitted response distributions are also stored, as `StochasticOutput`
+    objects in `out['f_stochastic']`, `out['g_stochastic']` and `out['h_stochastic']`. For polynomial chaos each
+    output carries the fitted expansion (`method_results`), from which Sobol indices can be obtained. If the output
+    turns out to be deterministic after evaluation, a float is stored instead of a 'StochasticOutput' object. This is
+    off by default, because the distributions make populations (and optimization histories) large.
     """
+
+    R2_KEYS = ('F_R2', 'G_R2', 'H_R2')
 
     def __init__(self, des_vars: Union[List[Variable], ArchDesignSpace],
                  param_space: StochasticParameterSpace,
@@ -93,9 +101,11 @@ class StochasticArchOptProblem(ArchOptProblemBase):
                  obj_scalar: Optional[List[Scalarization]] = None,
                  ieq_constr_scalar: Optional[List[Scalarization]] = None,
                  eq_constr_scalar: Optional[List[Scalarization]] = None,
+                 keep_stochastic_outputs: bool = False,
                  **kwargs):
 
         check_dependency()
+        self.keep_stochastic_outputs = keep_stochastic_outputs
         self.obj_scalar = self.check_scalars(obj_scalar, n_obj)
         self.ieq_constr_scalar = self.check_scalars(ieq_constr_scalar, n_ieq_constr)
         self.eq_constr_scalar = self.check_scalars(eq_constr_scalar, n_eq_constr)
@@ -140,19 +150,35 @@ class StochasticArchOptProblem(ArchOptProblemBase):
 
     def _evaluate(self, x, out, *args, **kwargs):
         n = x.shape[0]
-        f_stoch = np.empty((n, self.n_obj), dtype=object)
-        g_stoch = np.empty((n, self.n_ieq_constr), dtype=object)
-        h_stoch = np.empty((n, self.n_eq_constr), dtype=object)
-        kwargs.update(f_stoch_out=f_stoch, g_stoch_out=g_stoch, h_stoch_out=h_stoch)
+        f_r2 = np.full((n, self.n_obj), np.nan)
+        g_r2 = np.full((n, self.n_ieq_constr), np.nan)
+        h_r2 = np.full((n, self.n_eq_constr), np.nan)
+        kwargs.update(f_r2_out=f_r2, g_r2_out=g_r2, h_r2_out=h_r2)
+
+        if self.keep_stochastic_outputs:
+            f_stoch = np.empty((n, self.n_obj), dtype=object)
+            g_stoch = np.empty((n, self.n_ieq_constr), dtype=object)
+            h_stoch = np.empty((n, self.n_eq_constr), dtype=object)
+            kwargs.update(f_stoch_out=f_stoch, g_stoch_out=g_stoch, h_stoch_out=h_stoch)
 
         super()._evaluate(x, out, *args, **kwargs)
-        out['f_stochastic'] = f_stoch
-        out['g_stochastic'] = g_stoch
-        out['h_stochastic'] = h_stoch
+
+        out['F_R2'] = f_r2
+        if self.n_ieq_constr > 0:
+            out['G_R2'] = g_r2
+        if self.n_eq_constr > 0:
+            out['H_R2'] = h_r2
+
+        if self.keep_stochastic_outputs:
+            out['f_stochastic'] = f_stoch
+            out['g_stochastic'] = g_stoch
+            out['h_stochastic'] = h_stoch
 
 
     def _arch_evaluate(self, x: np.ndarray, is_active_out: np.ndarray, f_out: np.ndarray, g_out: np.ndarray,
-                       h_out: np.ndarray, *args, f_stoch_out: np.ndarray=None, g_stoch_out: np.ndarray=None, h_stoch_out: np.ndarray=None, **kwargs):
+                       h_out: np.ndarray, *args, f_r2_out: np.ndarray = None, g_r2_out: np.ndarray = None,
+                       h_r2_out: np.ndarray = None, f_stoch_out: np.ndarray = None, g_stoch_out: np.ndarray = None,
+                       h_stoch_out: np.ndarray = None, **kwargs):
         """
         Evaluate architecture for the provided design vectors and samples.
         Implement _arch_evaluate_sample to evaluate architecture for single samples realizations.
@@ -175,21 +201,30 @@ class StochasticArchOptProblem(ArchOptProblemBase):
             self._arch_evaluate_sample(x, is_active_out, f_s[:, i, :], g_s[:, i, :], h_s[:, i, :], samples[i, :],*args, **kwargs)
 
         # Evaluate the stochastic result for all the evaluated design vectors and samples
+        n_f, n_g = self.n_obj, self.n_ieq_constr
         for x_i in range(n_x):
-            outputs = self.uq_method.process_results(np.concatenate([f_s[x_i], g_s[x_i], h_s[x_i]], axis=1), self.param_space)
+            outputs, r2 = self.uq_method.process_results(
+                np.concatenate([f_s[x_i], g_s[x_i], h_s[x_i]], axis=1), self.param_space)
+
+            # Surrogate training accuracy per response
+            for r2_out, r2_values in [(f_r2_out, r2[:n_f]), (g_r2_out, r2[n_f:n_f+n_g]), (h_r2_out, r2[n_f+n_g:])]:
+                if r2_out is not None:
+                    r2_out[x_i, :] = r2_values
 
             # Reduce the sampled responses of each design point to the values the optimizer sees
-            n_f, n_g = self.n_obj, self.n_ieq_constr
             for f_i, output in enumerate(outputs[:n_f]):
-                f_stoch_out[x_i, f_i] = output
+                if f_stoch_out is not None:
+                    f_stoch_out[x_i, f_i] = output
                 obj_scalar = self.obj_scalar[f_i]
                 f_out[x_i, f_i] = obj_scalar.scalarize(output) if not isinstance(output, float) else output
             for g_i, output in enumerate(outputs[n_f:n_f+n_g]):
-                g_stoch_out[x_i, g_i] = output
+                if g_stoch_out is not None:
+                    g_stoch_out[x_i, g_i] = output
                 ieq_constr_scalar = self.ieq_constr_scalar[g_i]
                 g_out[x_i, g_i] = ieq_constr_scalar.scalarize(output) if not isinstance(output, float) else output
             for h_i, output in enumerate(outputs[n_f+n_g:]):
-                h_stoch_out[x_i, h_i] = output
+                if h_stoch_out is not None:
+                    h_stoch_out[x_i, h_i] = output
                 eq_constr_scalar = self.eq_constr_scalar[h_i]
                 h_out[x_i, h_i] = eq_constr_scalar.scalarize(output) if not isinstance(output, float) else output
 

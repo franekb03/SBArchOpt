@@ -27,7 +27,7 @@ from __future__ import annotations
 import copy
 
 import numpy as np
-from typing import List, Optional, Union, Any
+from typing import List, Optional, Union, Any, Tuple
 
 try:
     import openturns as ot
@@ -43,10 +43,34 @@ def check_dependency():
 
 
 __all__ = ['Scalarization', 'Mean', 'Margin', 'Quantile', 'StochasticParameter', 'StochasticParameterSpace',
-           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput', 'AdaptivePolynomialChaos', 'HAS_UNCERTAINTY', 'check_dependency']
+           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput', 'AdaptivePolynomialChaos', 'HAS_UNCERTAINTY', 'check_dependency',
+           'training_r2']
 
 EvaluationOutput = Union['StochasticOutput', float]
 """Output either distribution or numeric value."""
+
+
+def training_r2(y_true, y_pred) -> float:
+    """
+    Coefficient of determination (R2 = 1 - SS_res/SS_tot) of a surrogate on the points it was trained on.
+
+    - NaN if any true or predicted value is not finite (e.g. a failed evaluation)
+    - for a constant response (SS_tot = 0): 1.0 if the surrogate reproduces it, NaN otherwise
+    """
+    y_true = np.asarray(y_true, dtype=float).ravel()
+    y_pred = np.asarray(y_pred, dtype=float).ravel()
+    if y_true.size == 0 or y_true.shape != y_pred.shape \
+            or not np.all(np.isfinite(y_true)) or not np.all(np.isfinite(y_pred)):
+        return np.nan
+
+    mean = float(np.mean(y_true))
+    tol = 1e-12*max(abs(mean), 1.)
+    ss_res = float(np.sum((y_true - y_pred)**2))
+    if float(np.std(y_true)) <= tol:
+        return 1. if np.sqrt(ss_res/y_true.size) <= 1e-8*max(abs(mean), 1.) else np.nan
+
+    ss_tot = float(np.sum((y_true - mean)**2))
+    return 1. - ss_res/ss_tot
 
 class StochasticParameter:
     """
@@ -336,10 +360,11 @@ class UQMethod:
         """Draw the design of experiments in the parameter space; override to use a different design"""
         return param_space.get_lhs_samples(n_evaluations)
 
-    def process_results(self, results, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results, *args, **kwargs) -> Tuple[List[EvaluationOutput], np.ndarray]:
         """
         Turn the responses of one design point (an n_samples x (n_obj+n_ieq_constr+n_eq_constr) matrix) into the
-        list of EvaluationOutput objects.
+        list of EvaluationOutput objects, one per response column, and the training R2 of the surrogate fitted to
+        each response (an array of length n_responses; NaN if the method fits no surrogate or the fit failed).
         """
         raise NotImplementedError
 
@@ -360,12 +385,15 @@ class MonteCarlo(UQMethod):
         """Draw samples with LHS method"""
         return param_space.get_lhs_samples(n_evaluations)
 
-    def process_results(self, results, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results, *args, **kwargs) -> Tuple[List[EvaluationOutput], np.ndarray]:
         results = np.asarray(results, dtype=float)
 
         sample = ot.Sample(results)
         outputs = [StochasticOutput.from_output_samples(sample[:, i]) for i in range(results.shape[1])]
-        return outputs
+
+        # No surrogate is trained, so there is no training accuracy
+        r2 = np.full(results.shape[1], np.nan)
+        return outputs, r2
 
     def __repr__(self) -> str:
         return 'Monte Carlo'
@@ -426,7 +454,8 @@ class PolynomialChaos(UQMethod):
         return ot.FunctionalChaosAlgorithm(input_sample, output_sample, distribution,
                                            adaptive_strategy, projection_strategy)
 
-    def process_results(self, results, param_space: Optional[StochasticParameterSpace]=None, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results, param_space: Optional[StochasticParameterSpace]=None, *args, **kwargs) \
+            -> Tuple[List[EvaluationOutput], np.ndarray]:
         if param_space is None:
             raise RuntimeError('Parameter space not specified')
 
@@ -435,6 +464,7 @@ class PolynomialChaos(UQMethod):
         metamodel_input = ot.Sample(self.get_samples(param_space, self.n_metamodel_samples))
 
         outputs = []
+        r2 = np.full(results.shape[1], np.nan)
         for i_out in range(results.shape[1]):
             values = results[:, i_out]
 
@@ -449,9 +479,10 @@ class PolynomialChaos(UQMethod):
                 algorithm.run()
                 chaos_result = algorithm.getResult()
                 samples = chaos_result.getMetaModel()(metamodel_input)
+                r2[i_out] = training_r2(values, chaos_result.getMetaModel()(input_sample))
 
             outputs.append(StochasticOutput.from_output_samples(samples, chaos_result))
-        return outputs
+        return outputs, r2
 
     def __repr__(self) -> str:
         return 'Polynomial Chaos Expansion'
@@ -656,23 +687,32 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         return len(hist) >= 3 and hist[-1] <= hist[-2] <= hist[-3]
 
     def process_results(self, results, param_space: Optional[StochasticParameterSpace]=None,
-                        chaos_results: Optional[List[Optional[ot.FunctionalChaosResult]]]=None, *args, **kwargs) -> list[EvaluationOutput]:
+                        chaos_results: Optional[List[Optional[ot.FunctionalChaosResult]]]=None, *args,
+                        samples: Optional[np.ndarray] = None, **kwargs) -> Tuple[List[EvaluationOutput], np.ndarray]:
+        """
+        `results` are the responses at the training `samples` (the parameter realizations the expansions in
+        `chaos_results` were trained on); `samples` is needed to compute the training R2, which is NaN without it.
+        """
 
         if param_space is None or chaos_results is None:
             raise ValueError('param_space and results are required')
 
         metamodel_input = self.get_val_samples(param_space, self.n_metamodel_samples)
+        results = np.asarray(results, dtype=float).reshape(-1, len(chaos_results)) if results is not None else None
 
         outputs = []
-        for result in chaos_results:
+        r2 = np.full(len(chaos_results), np.nan)
+        for i_out, result in enumerate(chaos_results):
             # Execute nan policy
             if result is None:
-                samples = ot.Sample(np.full((self.n_metamodel_samples, 1), np.nan))
+                metamodel_samples = ot.Sample(np.full((self.n_metamodel_samples, 1), np.nan))
             else:
-                samples = result.getMetaModel()(metamodel_input)
+                metamodel_samples = result.getMetaModel()(metamodel_input)
+                if samples is not None and results is not None:
+                    r2[i_out] = training_r2(results[:, i_out], result.getMetaModel()(ot.Sample(np.asarray(samples))))
 
-            outputs.append(StochasticOutput.from_output_samples(samples, result))
-        return outputs
+            outputs.append(StochasticOutput.from_output_samples(metamodel_samples, result))
+        return outputs, r2
 
     def __repr__(self) -> str:
         return 'Adaptive Polynomial Chaos Expansion'

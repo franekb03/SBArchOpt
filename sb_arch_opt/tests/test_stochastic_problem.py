@@ -1,11 +1,12 @@
 import pytest
 import numpy as np
+from pymoo.core.variable import Real
 
 try:
     import openturns as ot
     from sb_arch_opt.uncertainty import *
     from sb_arch_opt.stochastic_problem import StochasticArchOptProblem
-    from sb_arch_opt.tests.conftest import (VectorizedProblem, HierarchicalProblem,
+    from sb_arch_opt.tests.conftest import (VectorizedProblem, HierarchicalProblem, AllResponseKindsProblem,
                                             DeterministicResponseProblem, make_space)
 
 except ImportError:
@@ -99,9 +100,11 @@ def test_process_results():
     space = make_space(ot.Normal(0., 1.))
     method = MonteCarlo(n_evaluations=3, seed=42)
 
-    outputs = method.process_results(np.array([[1., 10., 20.], [2., 11., 21.], [3., 12., 22.]]))
+    outputs, r2 = method.process_results(np.array([[1., 10., 20.], [2., 11., 21.], [3., 12., 22.]]))
 
     assert len(outputs) == 3  # one output per response column
+    assert r2.shape == (3,)
+    assert np.all(np.isnan(r2))  # Monte Carlo trains no surrogate
     assert [output.mean for output in outputs] == pytest.approx([2., 11., 21.])
     assert all(output.method_results is None for output in outputs)  # Monte Carlo has nothing beyond the samples
 
@@ -153,8 +156,8 @@ def test_hierarchical_problem_with_constraint(hierarchical_problem):
     assert np.all(np.isfinite(out['G']))
 
 
-def test_response_kinds_use_their_own_scalar(all_response_kinds_problem):
-    problem = all_response_kinds_problem
+def test_response_kinds_use_their_own_scalar():
+    problem = AllResponseKindsProblem(keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[.5]]), return_as_dictionary=True)
 
     # Each response kind is published in its own object array, laid out like F, G and H
@@ -177,8 +180,8 @@ def test_scalar_counts_checked_per_response_kind():
     HierarchicalProblem(ieq_constr_scalar=[Mean()])  # a matching count is accepted
 
 
-def test_statistics_available_per_design_point(stochastic_problem):
-    out = stochastic_problem.evaluate(np.array([[1., 0.], [0., 0.]]), return_as_dictionary=True)
+def test_statistics_available_per_design_point():
+    out = VectorizedProblem(keep_stochastic_outputs=True).evaluate(np.array([[1., 0.], [0., 0.]]), return_as_dictionary=True)
 
     assert out['f_stochastic'].shape == (2, 1)
     assert all(isinstance(output, StochasticOutput) for output in out['f_stochastic'].ravel())
@@ -190,7 +193,7 @@ def test_statistics_available_per_design_point(stochastic_problem):
 
 
 def test_reported_statistics_reproduce_the_reduced_value():
-    problem = VectorizedProblem(n=200, obj_scalar=[Margin(k=2.)])
+    problem = VectorizedProblem(n=200, obj_scalar=[Margin(k=2.)], keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[1., 0.], [.5, .5]]), return_as_dictionary=True)
 
     for i, output in enumerate(out['f_stochastic'][:, 0]):
@@ -214,7 +217,8 @@ def test_a_response_that_does_not_depend_on_the_parameters(method_name):
     uq_method = {'MonteCarlo': MonteCarlo, 'PolynomialChaos': PolynomialChaos}[method_name](n_evaluations=50, seed=3)
     # A response that is constant over the realizations has no distribution to fit: it is reported as the value
     # itself, so no scalarization can add a margin to it
-    problem = DeterministicResponseProblem(uq_method=uq_method, obj_scalar=[Mean(), Margin(k=2.)])
+    problem = DeterministicResponseProblem(uq_method=uq_method, obj_scalar=[Mean(), Margin(k=2.)],
+                                           keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[.5], [1.]]), return_as_dictionary=True)
 
     assert np.all(np.isfinite(out['F']))
@@ -233,7 +237,7 @@ def test_a_response_that_does_not_depend_on_the_parameters(method_name):
 def test_a_failed_sample_fails_the_design_point():
     # Any non-finite sample discards the design point: with a single failed evaluation the model is not
     # trustworthy at that point, and SBArchOpt treats NaN as a hidden-constraint violation
-    problem = VectorizedProblem(n=50, fail=True)
+    problem = VectorizedProblem(n=50, fail=True, keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[.5, .5]]), return_as_dictionary=True)
 
     # There is no distribution to fit, so the response comes back as NaN rather than as an output
@@ -244,7 +248,8 @@ def test_a_failed_sample_fails_the_design_point():
 
 def test_pce_through_the_problem():
     # Regression: the problem called process_results without the parameter space, which PCE requires
-    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()])
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()],
+                                keep_stochastic_outputs=True)
     x = np.array([[.5, .5]])
     out = problem.evaluate(x, return_as_dictionary=True)
 
@@ -266,7 +271,8 @@ def test_pce_terms_and_sample_requirement():
 
 
 def test_pce_provides_chaos_result_for_sensitivity_analysis():
-    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()])
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()],
+                                keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[.5, .5]]), return_as_dictionary=True)
 
     chaos_result = out['f_stochastic'][0, 0].method_results
@@ -278,7 +284,8 @@ def test_pce_provides_chaos_result_for_sensitivity_analysis():
 
 def test_pce_fails_the_design_point_when_evaluations_fail():
     # A response with failed evaluations cannot be fitted; the design point then fails as usual
-    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()], fail=True)
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()], fail=True,
+                                keep_stochastic_outputs=True)
     out = problem.evaluate(np.array([[.5, .5]]), return_as_dictionary=True)
 
     assert not np.isfinite(out['f_stochastic'][0, 0])
@@ -297,3 +304,107 @@ def test_sequence():
     assert samples.shape == (50, 2)
     assert samples2.shape == (70, 2)
     assert np.allclose(samples, samples2[:50])
+
+def test_training_r2():
+    y = np.array([1., 2., 3., 4.])
+    assert training_r2(y, y) == pytest.approx(1.)
+    assert training_r2(y, np.full(4, y.mean())) == pytest.approx(0.)
+    assert training_r2(y, y[::-1]) < 0.  # worse than predicting the mean
+
+    assert np.isnan(training_r2([1., np.nan, 3.], [1., 2., 3.]))  # failed evaluation
+    assert np.isnan(training_r2(y, [1., 2., np.inf, 4.]))
+
+    assert training_r2([2., 2., 2.], [2., 2., 2.]) == 1.  # constant response, reproduced
+    assert np.isnan(training_r2([2., 2., 2.], [2., 3., 2.]))  # constant response, not reproduced
+
+
+def test_r2_replaces_stochastic_outputs_by_default(all_response_kinds_problem):
+    out = all_response_kinds_problem.evaluate(np.array([[.2], [.5], [.8]]), return_as_dictionary=True)
+
+    for key in ['f_stochastic', 'g_stochastic', 'h_stochastic']:
+        assert key not in out
+
+    # Laid out like F, G and H
+    assert out['F_R2'].shape == (3, 1)
+    assert out['G_R2'].shape == (3, 1)
+    assert out['H_R2'].shape == (3, 1)
+    assert out['F_R2'].dtype == float
+    assert np.all(np.isnan(out['F_R2']))  # Monte Carlo trains no surrogate
+
+
+def test_r2_keys_only_for_present_constraints(stochastic_problem):
+    out = stochastic_problem.evaluate(np.array([[.5, .5]]), return_as_dictionary=True)
+    assert out['F_R2'].shape == (1, 1)
+    assert 'G_R2' not in out
+    assert 'H_R2' not in out
+
+
+def test_pce_r2_of_a_representable_response():
+    # f = (u - x0)^2 + x1^2 is a degree-2 polynomial in u, which a degree-3 expansion fits exactly
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42))
+    out = problem.evaluate(np.array([[.5, .5], [1., 0.]]), return_as_dictionary=True)
+
+    assert out['F_R2'].shape == (2, 1)
+    assert np.allclose(out['F_R2'], 1., atol=1e-8)
+
+
+class _StepResponseProblem(StochasticArchOptProblem):
+    """A response with a jump in the stochastic parameter, which a low-degree polynomial cannot represent"""
+
+    def __init__(self, **kwargs):
+        super().__init__([Real(bounds=(0., 1.))], param_space=make_space(ot.Uniform(-1., 1.)),
+                         uq_method=PolynomialChaos(degree=2, n_evaluations=50, seed=42), n_obj=2, **kwargs)
+
+    def _is_conditionally_active(self):
+        return [False]
+
+    def _correct_x(self, x, is_active):
+        pass
+
+    def _arch_evaluate_sample(self, x, is_active, f_out, g_out, h_out, parameters, *args, **kwargs):
+        f_out[:, 0] = x[:, 0] + (1. if parameters[0] > 0. else 0.)
+        f_out[:, 1] = 2.*x[:, 0]  # does not depend on the parameter
+
+
+def test_pce_r2_of_a_response_it_cannot_represent():
+    out = _StepResponseProblem().evaluate(np.array([[.5]]), return_as_dictionary=True)
+
+    assert 0. < out['F_R2'][0, 0] < .95
+    assert out['F_R2'][0, 1] == 1.  # constant response
+
+
+def test_pce_r2_of_a_failed_design_point():
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), fail=True)
+    out = problem.evaluate(np.array([[.5, .5]]), return_as_dictionary=True)
+    assert np.isnan(out['F_R2'][0, 0])
+
+
+def test_r2_reaches_the_population():
+    from pymoo.core.evaluator import Evaluator
+    from pymoo.core.population import Population
+
+    problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42))
+    pop = Evaluator().eval(problem, Population.new(X=np.array([[.5, .5], [1., 0.]])))
+
+    r2 = pop.get('F_R2')
+    assert r2.shape == (2, 1)
+    assert np.allclose(r2, 1., atol=1e-8)
+    assert pop.get('f_stochastic')[0] is None
+
+
+def test_adaptive_pce_training_r2():
+    uq = AdaptivePolynomialChaos(n_evaluations=40, seed=42)
+    space = make_space(ot.Uniform(-1., 1.), ot.Uniform(-1., 1.))
+    samples = uq.get_samples(space)
+    results = np.column_stack([samples[:, 0]**2 + samples[:, 1], np.sign(samples[:, 0])])
+
+    converged, _, eval_kwargs = uq.train_and_validate(samples, results, space)
+    outputs, r2 = uq.process_results(results, space, chaos_results=eval_kwargs['chaos_results'], samples=samples)
+
+    assert len(outputs) == 2
+    assert r2[0] == pytest.approx(1., abs=1e-6)
+    assert r2[1] < 1.
+
+    # Without the training samples there is nothing to compare against
+    _, r2_no_samples = uq.process_results(results, space, chaos_results=eval_kwargs['chaos_results'])
+    assert np.all(np.isnan(r2_no_samples))
