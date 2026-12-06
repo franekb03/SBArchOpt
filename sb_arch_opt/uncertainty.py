@@ -156,11 +156,13 @@ class StochasticOutput:
     :param dist: the output distribution for the specific objective or constraint.
     """
 
-    def __init__(self, dist: ot.Distribution, samples: np.ndarray, method_results=None):
+    def __init__(self, dist: ot.Distribution, samples: np.ndarray, method_results=None, r2: float=None, q2: float=None):
         check_dependency()
         self.dist = dist
         self.samples = samples
         self.method_results = method_results
+        self.r2 = r2
+        self.q2 = q2
 
     @staticmethod
     def build_distribution(output_samples: ot.Sample) -> Union[ot.Distribution, float]:
@@ -176,7 +178,7 @@ class StochasticOutput:
             return ot.KernelSmoothing().build(output_samples)
 
     @classmethod
-    def from_output_samples(cls, output_samples: ot.Sample, method_results=None) -> EvaluationOutput:
+    def from_output_samples(cls, output_samples: ot.Sample, method_results=None, r2: float=None, q2: float=None) -> EvaluationOutput:
         """
         Construct the object from evaluation output samples of a single objective or constraint.
         If the variance of the provided samples is statistically insignificant,
@@ -187,7 +189,7 @@ class StochasticOutput:
         dist = cls.build_distribution(output_samples)
         if isinstance(dist, float):
             return dist
-        return cls(dist=dist, samples=values, method_results=method_results)
+        return cls(dist=dist, samples=values, method_results=method_results, r2=r2, q2=q2)
 
     @property
     def mean(self) -> float:
@@ -303,13 +305,15 @@ class UQMethod:
     :param seed: optional seed the OpenTURNS generator before drawing, so the design is reproducible
     """
 
-    def __init__(self, n_evaluations: Optional[int] = None, seed: int = 42):
+    def __init__(self, n_evaluations: Optional[int] = None, seed: int = 42, validate_results: bool = False, k_folds: Optional[int] = None):
         check_dependency()
         if n_evaluations is not None and n_evaluations <= 0:
             raise ValueError('n_evaluations must be specified: it is the number of expensive evaluations '
                              'per design point')
         self.n_evaluations = n_evaluations
         self.seed = seed
+        self.validate_results = validate_results
+        self.k_folds = k_folds
 
     @property
     def adaptive_uq_method(self) -> bool:
@@ -338,6 +342,23 @@ class UQMethod:
     def _draw_samples(param_space: StochasticParameterSpace, n_evaluations: int) -> np.ndarray:
         """Draw the design of experiments in the parameter space; override to use a different design"""
         return param_space.get_lhs_samples(n_evaluations)
+
+    @staticmethod
+    def _compute_r2(model, x_train, y_train):
+        val_train = ot.MetaModelValidation(y_train, model(x_train))
+        r2_train = val_train.computeR2Score()
+        return r2_train[0]
+
+    @staticmethod
+    def _cross_validate(model, x_train, k_folds: Optional[int] = None):
+        if k_folds is None:
+            val_loo = ot.FunctionalChaosValidation(model)
+            q2_loo = val_loo.computeR2Score()
+            return q2_loo[0]
+        else:
+            val_kf = ot.FunctionalChaosValidation(model, ot.KFoldSplitter(x_train.getSize(), k_folds))
+            q2_kf = val_kf.computeR2Score()
+            return q2_kf[0]
 
     def process_results(self, results, *args, **kwargs) -> list[EvaluationOutput]:
         """
@@ -440,9 +461,7 @@ class PolynomialChaos(UQMethod):
         outputs = []
         for i_out in range(results.shape[1]):
             values = results[:, i_out]
-
-            # A response with failed evaluations cannot be fitted: pass the raw samples through instead, so that
-            # the problem's nan_policy decides what happens to this design point
+            r2, q2 = None, None
             if not np.all(np.isfinite(values)):
                 samples = ot.Sample(values.reshape((-1, 1)))
                 chaos_result = None
@@ -452,8 +471,14 @@ class PolynomialChaos(UQMethod):
                 algorithm.run()
                 chaos_result = algorithm.getResult()
                 samples = chaos_result.getMetaModel()(metamodel_input)
+                try:
+                    r2 = self._compute_r2(chaos_result.getMetaModel(), input_sample, ot.Sample(values.reshape((-1, 1))))
+                    if self.validate:
+                        q2 = self._cross_validate(chaos_result, input_sample, self.k_folds)
+                except:
+                    r2, q2 = None, None
 
-            outputs.append(StochasticOutput.from_output_samples(samples, chaos_result))
+            outputs.append(StochasticOutput.from_output_samples(samples, chaos_result, r2=r2, q2=q2))
         return outputs
 
     def __repr__(self) -> str:
