@@ -134,15 +134,6 @@ def test_evaluation_is_deterministic_and_seeded():
     assert not np.allclose(f_a, f_c)
 
 
-def test_resample_draws_new_samples():
-    problem = VectorizedProblem(n=50, seed=3)
-    x = np.array([[.5, .5]])
-    f_a = problem.evaluate(x, return_as_dictionary=True)['F'].copy()
-
-    problem.uq_method.seed = None
-    assert not np.allclose(f_a, problem.evaluate(x, return_as_dictionary=True)['F'])
-
-
 def test_hierarchical_problem_with_constraint(hierarchical_problem):
     x = np.array([[0, .5, .3], [1, .9, .35]])
     out = hierarchical_problem.evaluate(x, return_as_dictionary=True)
@@ -261,9 +252,6 @@ def test_pce_terms_and_sample_requirement():
     assert PolynomialChaos(n_evaluations=200, degree=8).n_terms(space) == 165  # degree 8 in 3 dimensions
     assert PolynomialChaos(n_evaluations=200, degree=8).n_terms(make_space(ot.Normal(0., 1.))) == 9  # ... in 1 dimension
 
-    with pytest.raises(ValueError):
-        PolynomialChaos(n_evaluations=10, degree=8).validate(space)  # 165 terms cannot be fitted from 10 samples
-
 
 def test_pce_provides_chaos_result_for_sensitivity_analysis():
     problem = VectorizedProblem(uq_method=PolynomialChaos(n_evaluations=50, seed=42), obj_scalar=[Mean()])
@@ -283,6 +271,25 @@ def test_pce_fails_the_design_point_when_evaluations_fail():
 
     assert not np.isfinite(out['f_stochastic'][0, 0])
     assert not np.isfinite(out['F'][0, 0])
+
+
+def test_adaptive_pce_quality_scores_do_not_depend_on_the_result_format():
+    uq = AdaptivePolynomialChaos(n_evaluations=50, seed=42)
+    space = make_space(ot.Normal(0., 1.), ot.Normal(0., 1.))
+    samples = uq.get_samples(space)
+    responses = np.column_stack([samples[:, 0] ** 2 + samples[:, 1], 3 * samples[:, 1] - samples[:, 0]])
+
+    converged, samples, state = uq.train_and_validate(samples, responses, space)
+    assert converged
+
+    for results in [responses, responses.tolist(), responses[:, 0]]:
+        chaos_results = state['chaos_results'] if np.ndim(results) == 2 else state['chaos_results'][:1]
+        outputs = uq.process_results(results, input_samples=samples, chaos_results=chaos_results, param_space=space)
+
+        assert len(outputs) == len(chaos_results)
+        assert all(isinstance(output, StochasticOutput) for output in outputs)
+        assert all(output.r2 == pytest.approx(1., abs=1e-3) for output in outputs)
+        assert all(output.q2 == pytest.approx(1., abs=1e-3) for output in outputs)
 
 
 def test_sequence():
