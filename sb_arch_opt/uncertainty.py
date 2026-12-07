@@ -36,7 +36,7 @@ except ImportError:
     HAS_UNCERTAINTY = False
 
 
-def check_dependency():
+def check_dependency() -> None:
     if not HAS_UNCERTAINTY:
         raise ImportError(
             'Looks like SBArchOpt uncertainty package is not installed! Run: pip install sb-arch-opt[uncertainty]')
@@ -60,12 +60,12 @@ class StochasticParameter:
      :param ref: Optional reference object used for matching with the related class
      """
 
-    def __init__(self, name, dist: ot.DistributionImplementation, ref=None):
+    def __init__(self, name: str, dist: ot.DistributionImplementation, ref: Any = None) -> None:
         check_dependency()
         self.name = name
         self.dist = dist
         self.ref = ref
-        self._sample = None
+        self._sample: Optional[float] = None
 
     @property
     def sample(self) -> float:
@@ -75,7 +75,7 @@ class StochasticParameter:
         return self._sample
 
     @sample.setter
-    def sample(self, value: float):
+    def sample(self, value: float) -> None:
         self._sample = value
 
 
@@ -87,12 +87,12 @@ class StochasticParameterSpace:
      :param parameters: the stochastic parameters
      """
 
-    def __init__(self, parameters: List[StochasticParameter]):
+    def __init__(self, parameters: List[StochasticParameter]) -> None:
         check_dependency()
         self._parameters = parameters
 
     @classmethod
-    def from_joint_dist(cls, joint_dist: ot.JointDistribution):
+    def from_joint_dist(cls, joint_dist: ot.JointDistribution) -> 'StochasticParameterSpace':
         parameters = []
         for i in range(joint_dist.getDimension()):
             dist = joint_dist.getMarginal(i)
@@ -142,7 +142,8 @@ class StochasticParameterSpace:
         result = lhs.generate()
         return np.array(result)
 
-    def get_samples_from_qmc(self, sequence: ot.LowDiscrepancySequenceImplementation, n_samples) -> np.ndarray:
+    def get_samples_from_qmc(self, sequence: ot.LowDiscrepancySequenceImplementation,
+                             n_samples: int) -> np.ndarray:
         exp = ot.LowDiscrepancyExperiment(sequence, self.joint_dist, n_samples, True)
         exp.setRandomize(True)
         result = exp.generate()
@@ -156,11 +157,14 @@ class StochasticOutput:
     :param dist: the output distribution for the specific objective or constraint.
     """
 
-    def __init__(self, dist: ot.Distribution, samples: np.ndarray, method_results=None):
+    def __init__(self, dist: ot.Distribution, samples: np.ndarray,
+                 method_results: Any = None, r2: Optional[float] = None, q2: Optional[float] = None) -> None:
         check_dependency()
         self.dist = dist
         self.samples = samples
         self.method_results = method_results
+        self.r2 = r2
+        self.q2 = q2
 
     @staticmethod
     def build_distribution(output_samples: ot.Sample) -> Union[ot.Distribution, float]:
@@ -176,7 +180,8 @@ class StochasticOutput:
             return ot.KernelSmoothing().build(output_samples)
 
     @classmethod
-    def from_output_samples(cls, output_samples: ot.Sample, method_results=None) -> EvaluationOutput:
+    def from_output_samples(cls, output_samples: ot.Sample, method_results: Any = None,
+                            r2: Optional[float] = None, q2: Optional[float] = None) -> EvaluationOutput:
         """
         Construct the object from evaluation output samples of a single objective or constraint.
         If the variance of the provided samples is statistically insignificant,
@@ -187,7 +192,7 @@ class StochasticOutput:
         dist = cls.build_distribution(output_samples)
         if isinstance(dist, float):
             return dist
-        return cls(dist=dist, samples=values, method_results=method_results)
+        return cls(dist=dist, samples=values, method_results=method_results, r2=r2, q2=q2)
 
     @property
     def mean(self) -> float:
@@ -203,10 +208,10 @@ class StochasticOutput:
     def margin(self, k: float = 1.645, direction: int =-1) -> float:
         return self.mean - np.sign(direction) * k * self.std
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"(mean = {self.mean:.4g}, sigma = {self.std:.4g})"
 
-    def __str__(self):
+    def __str__(self) -> str:
         return repr(self)
 
 
@@ -219,17 +224,17 @@ class Scalarization:
     - Quantile
     """
 
-    def __init__(self):
+    def __init__(self) -> None:
         check_dependency()
 
     def scalarize(self, output: StochasticOutput) -> float:
         """Reduce an (n_samples x 1) sample of one response to a single value that the optimizer sees based on the optimization problem type."""
         raise NotImplementedError
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return self.__class__.__name__
 
-    def __str__(self):
+    def __str__(self) -> str:
         return repr(self)
 
 
@@ -252,7 +257,7 @@ class Margin(Scalarization):
     - :param direction: -1 for minimizing and +1 for maximizing.
     """
 
-    def __init__(self, k: float = 1.645, direction: int =-1):
+    def __init__(self, k: float = 1.645, direction: int =-1) -> None:
         super().__init__()
         self.k = k
         self.direction = direction
@@ -260,7 +265,7 @@ class Margin(Scalarization):
     def scalarize(self, output: StochasticOutput) -> float:
         return float(output.margin(self.k, self.direction))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Margin with k = {self.k}"
 
 
@@ -275,7 +280,7 @@ class Quantile(Scalarization):
 
     """
 
-    def __init__(self, q: float = 0.95, direction: int =-1):
+    def __init__(self, q: float = 0.95, direction: int =-1) -> None:
         super().__init__()
         if not 0. <= q <= 1.:
             raise ValueError(f'Quantile should be between 0 and 1: {q}')
@@ -286,7 +291,7 @@ class Quantile(Scalarization):
         q = self.q if self.direction == -1 else 1 - self.q
         return float(output.quantile(q))
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"Quantile with q = {self.q}"
 
 
@@ -303,13 +308,16 @@ class UQMethod:
     :param seed: optional seed the OpenTURNS generator before drawing, so the design is reproducible
     """
 
-    def __init__(self, n_evaluations: Optional[int] = None, seed: int = 42):
+    def __init__(self, n_evaluations: Optional[int] = None, seed: Optional[int] = 42,
+                 validate_results: bool = False, k_folds: Optional[int] = None) -> None:
         check_dependency()
         if n_evaluations is not None and n_evaluations <= 0:
             raise ValueError('n_evaluations must be specified: it is the number of expensive evaluations '
                              'per design point')
         self.n_evaluations = n_evaluations
         self.seed = seed
+        self.validate_results = validate_results
+        self.k_folds = k_folds
 
     @property
     def adaptive_uq_method(self) -> bool:
@@ -336,7 +344,26 @@ class UQMethod:
         """Draw the design of experiments in the parameter space; override to use a different design"""
         return param_space.get_lhs_samples(n_evaluations)
 
-    def process_results(self, results, *args, **kwargs) -> list[EvaluationOutput]:
+    @staticmethod
+    def _compute_r2(chaos_result: ot.FunctionalChaosResult, x_train: ot.Sample, y_train: ot.Sample) -> float:
+        model = chaos_result.getMetaModel()
+        val_train = ot.MetaModelValidation(y_train, model(x_train))
+        r2_train = val_train.computeR2Score()
+        return r2_train[0]
+
+    @staticmethod
+    def _cross_validate(chaos_result: ot.FunctionalChaosResult, x_train: ot.Sample,
+                        k_folds: Optional[int] = None) -> float:
+        if k_folds is None:
+            val_loo = ot.FunctionalChaosValidation(chaos_result)
+            q2_loo = val_loo.computeR2Score()
+            return q2_loo[0]
+        else:
+            val_kf = ot.FunctionalChaosValidation(chaos_result, ot.KFoldSplitter(x_train.getSize(), k_folds))
+            q2_kf = val_kf.computeR2Score()
+            return q2_kf[0]
+
+    def process_results(self, results: Any, *args: Any, **kwargs: Any) -> list[EvaluationOutput]:
         """
         Turn the responses of one design point (an n_samples x (n_obj+n_ieq_constr+n_eq_constr) matrix) into the
         list of EvaluationOutput objects.
@@ -346,7 +373,7 @@ class UQMethod:
     def __repr__(self) -> str:
         return self.__class__.__name__
 
-    def __str__(self):
+    def __str__(self) -> str:
         return repr(self)
 
 
@@ -360,7 +387,7 @@ class MonteCarlo(UQMethod):
         """Draw samples with LHS method"""
         return param_space.get_lhs_samples(n_evaluations)
 
-    def process_results(self, results, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results: Any, *args: Any, **kwargs: Any) -> list[EvaluationOutput]:
         results = np.asarray(results, dtype=float)
 
         sample = ot.Sample(results)
@@ -383,7 +410,7 @@ class PolynomialChaos(UQMethod):
      :param n_metamodel_samples: number of cheap evaluations of the trained model used to obtain the statistics
      """
 
-    def __init__(self, degree: int = 3, n_metamodel_samples: int = 10000, **kwargs):
+    def __init__(self, degree: int = 3, n_metamodel_samples: int = 10000, **kwargs: Any) -> None:
         self.degree = degree
         self.n_metamodel_samples = n_metamodel_samples
         super().__init__(**kwargs)
@@ -393,7 +420,7 @@ class PolynomialChaos(UQMethod):
         enumerate_function = ot.LinearEnumerateFunction(param_space.n_parameters)
         return enumerate_function.getBasisSizeFromTotalDegree(self.degree)
 
-    def validate(self, param_space: StochasticParameterSpace):
+    def validate(self, param_space: StochasticParameterSpace) -> None:
         """Check the expansion can be fitted from the budget"""
         n_terms = self.n_terms(param_space)
         if self.n_evaluations < n_terms:
@@ -407,11 +434,11 @@ class PolynomialChaos(UQMethod):
         return param_space.get_random_samples(n_evaluations)
 
     @staticmethod
-    def make_polynomials(distribution: ot.JointDistribution) -> list:
-        return [ot.StandardDistributionPolynomialFactory(distribution.getMarginal(i))
-                for i in range(distribution.getDimension())]
+    def make_polynomials(distribution: ot.JointDistribution) -> list[ot.Distribution]:
+        return [distribution.getMarginal(i) for i in range(distribution.getDimension())]
 
-    def _build_algorithm(self, param_space: StochasticParameterSpace, input_sample: ot.Sample, output_sample: ot.Sample) -> ot.FunctionalChaosAlgorithm:
+    def _build_algorithm(self, param_space: StochasticParameterSpace, input_sample: ot.Sample,
+                         output_sample: ot.Sample) -> ot.FunctionalChaosAlgorithm:
         """Train surrogate model with the least-squares method"""
         self.validate(param_space)
         distribution = param_space.joint_dist
@@ -426,7 +453,8 @@ class PolynomialChaos(UQMethod):
         return ot.FunctionalChaosAlgorithm(input_sample, output_sample, distribution,
                                            adaptive_strategy, projection_strategy)
 
-    def process_results(self, results, param_space: Optional[StochasticParameterSpace]=None, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results: Any, param_space: Optional[StochasticParameterSpace] = None,
+                        *args: Any, **kwargs: Any) -> list[EvaluationOutput]:
         if param_space is None:
             raise RuntimeError('Parameter space not specified')
 
@@ -437,9 +465,7 @@ class PolynomialChaos(UQMethod):
         outputs = []
         for i_out in range(results.shape[1]):
             values = results[:, i_out]
-
-            # A response with failed evaluations cannot be fitted: pass the raw samples through instead, so that
-            # the problem's nan_policy decides what happens to this design point
+            r2, q2 = None, None
             if not np.all(np.isfinite(values)):
                 samples = ot.Sample(values.reshape((-1, 1)))
                 chaos_result = None
@@ -449,8 +475,14 @@ class PolynomialChaos(UQMethod):
                 algorithm.run()
                 chaos_result = algorithm.getResult()
                 samples = chaos_result.getMetaModel()(metamodel_input)
+                try:
+                    r2 = self._compute_r2(chaos_result.getMetaModel(), input_sample, ot.Sample(values.reshape((-1, 1))))
+                    if self.validate_results:
+                        q2 = self._cross_validate(chaos_result, input_sample, self.k_folds)
+                except:
+                    r2, q2 = None, None
 
-            outputs.append(StochasticOutput.from_output_samples(samples, chaos_result))
+            outputs.append(StochasticOutput.from_output_samples(samples, chaos_result, r2=r2, q2=q2))
         return outputs
 
     def __repr__(self) -> str:
@@ -458,7 +490,7 @@ class PolynomialChaos(UQMethod):
 
 
 class AdaptiveUQMethod(UQMethod):
-    def __init__(self, n_add: int=5, **kwargs):
+    def __init__(self, n_add: int = 5, **kwargs: Any) -> None:
         if n_add <= 0:
             raise ValueError('n_add must be positive')
         self.n_add = n_add
@@ -469,7 +501,7 @@ class AdaptiveUQMethod(UQMethod):
         return True
 
     @property
-    def eval_kwargs(self) -> dict:
+    def eval_kwargs(self) -> dict[str, Any]:
         return {}
 
     @staticmethod
@@ -477,7 +509,7 @@ class AdaptiveUQMethod(UQMethod):
         sequence = ot.SobolSequence(param_space.n_parameters)
         return param_space.get_samples_from_qmc(sequence, n_evaluations)
 
-    def get_val_samples(self, param_space: StochasticParameterSpace, n_evaluations: int):
+    def get_val_samples(self, param_space: StochasticParameterSpace, n_evaluations: int) -> np.ndarray:
         if self.seed is not None:
             ot.RandomGenerator.SetSeed(self.seed)
         return param_space.get_lhs_samples(n_evaluations)
@@ -487,8 +519,8 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
     """Adaptive sparse PCE"""
 
     def __init__(self, init_degree: int = 1, threshold: float = 0.95,
-                 n_metamodel_samples: int = 10000, hyperbolic_trunc: bool = False, max_degree: int=30,
-                 cap_ratio: Optional[float] = 10, q_early_stop: bool = True, **kwargs):
+                 n_metamodel_samples: int = 10000, hyperbolic_trunc: bool = False, max_degree: int = 30,
+                 cap_ratio: Optional[float] = 10, q_early_stop: bool = True, **kwargs: Any) -> None:
         self.init_degree = init_degree
         self.threshold = threshold
         self.n_metamodel_samples = n_metamodel_samples
@@ -497,33 +529,31 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         self.q_early_stop = q_early_stop
         self.max_degree = max_degree
 
-        self._q_norms = [0.4, 0.5, 0.6, 0.75, 1.0]
+        self._q_norms: list[float] = [0.4, 0.5, 0.6, 0.75, 1.0]
 
         super().__init__(**kwargs)
 
     @property
-    def q_norms(self):
+    def q_norms(self) -> list[float]:
         if self.hyperbolic_trunc:
             return self._q_norms
         return [1.0]
 
     @q_norms.setter
-    def q_norms(self, q_norms: list[float]):
+    def q_norms(self, q_norms: list[float]) -> None:
         self._q_norms = q_norms
 
     @property
-    def eval_kwargs(self) -> dict:
+    def eval_kwargs(self) -> dict[str, Any]:
         return dict(degrees=None, r2_array=None, chaos_results=None, qs=None)
 
     def _build_algorithm(self, param_space: StochasticParameterSpace, x_train: ot.Sample,
                          y_train: ot.Sample, degree: int, q: float,
-                         polynomials: Optional[list] = None,
-                         *args, **kwargs) -> ot.FunctionalChaosAlgorithm:
+                         *args: Any, **kwargs: Any) -> ot.FunctionalChaosAlgorithm:
         """Sparse PCE"""
         distribution = param_space.joint_dist
         dimension = distribution.getDimension()
-        if polynomials is None:
-            polynomials = PolynomialChaos.make_polynomials(distribution)
+        polynomials = PolynomialChaos.make_polynomials(distribution)
         if self.hyperbolic_trunc:
             enumerate_function = ot.HyperbolicAnisotropicEnumerateFunction(dimension, q)
         else:
@@ -537,11 +567,11 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         return ot.FunctionalChaosAlgorithm(x_train, y_train, distribution,
                                            adaptive_strategy, projection_strategy)
 
-    def _fit(self, param_space, x_train, y_obj, degree, q, polynomials):
+    def _fit(self, param_space: StochasticParameterSpace, x_train: ot.Sample, y_obj: ot.Sample,
+             degree: int, q: float) -> tuple[float, Optional[ot.FunctionalChaosResult]]:
         """Fit one candidate PCE"""
         try:
-            algorithm = self._build_algorithm(param_space, x_train, y_obj, degree, q,
-                                              polynomials=polynomials)
+            algorithm = self._build_algorithm(param_space, x_train, y_obj, degree, q)
             algorithm.run()
             result = algorithm.getResult()
             if x_train.getSize() < 2 * result.getIndices().getSize():
@@ -552,9 +582,12 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         except Exception:
             return -np.inf, None
 
-    def train_and_validate(self, samples: Any, outputs: Any,
-                           param_space: StochasticParameterSpace, *,
-                           degrees=None, r2_array=None, chaos_results=None, qs=None):
+    def train_and_validate(self, samples: Union[np.ndarray, ot.Sample], outputs: Union[np.ndarray, ot.Sample],
+                           param_space: StochasticParameterSpace,
+                           degrees: Optional[np.ndarray] = None, r2_array: Optional[np.ndarray] = None,
+                           chaos_results: Optional[List[Optional[ot.FunctionalChaosResult]]] = None,
+                           qs: Optional[np.ndarray] = None
+                           ) -> tuple[bool, Union[ot.Sample, np.ndarray], dict[str, Any]]:
         x_train = ot.Sample(np.asarray(samples))
         y_train = ot.Sample(np.asarray(outputs).reshape(len(outputs), -1))
         n_obj = y_train.getDimension()
@@ -578,12 +611,11 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         qs = np.asarray(qs, dtype=float).copy()
 
         # Helpers
-        polynomials = PolynomialChaos.make_polynomials(param_space.joint_dist)
         q_values = np.sort(np.asarray(self.q_norms, dtype=float))
         max_size = np.inf if self.cap_ratio is None else self.cap_ratio * n_samples
-        sizes = {}
+        sizes: dict[tuple[int, float], int] = {}
 
-        def size_of(p, q):
+        def size_of(p: int, q: float) -> int:
             if (p, q) not in sizes:
                 enum = ot.HyperbolicAnisotropicEnumerateFunction(dim, q)
                 sizes[(p, q)] = enum.getBasisSizeFromTotalDegree(p)
@@ -617,7 +649,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                     if size > max_size or prev_size == size:
                         break
 
-                    q2, result = self._fit(param_space, x_train, y_obj, degree, q, polynomials)
+                    q2, result = self._fit(param_space, x_train, y_obj, degree, q)
                     q_hist.append(q2)
 
                     best_q2_p = max(best_q2_p, q2)
@@ -638,8 +670,8 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
 
             r2_array[j] = best_q2
 
-        eval_kwargs = dict(degrees=degrees, r2_array=r2_array,
-                           chaos_results=chaos_results, qs=qs)
+        eval_kwargs: dict[str, Any] = dict(degrees=degrees, r2_array=r2_array,
+                                           chaos_results=chaos_results, qs=qs)
 
         converged = bool(np.all(r2_array >= self.threshold))
 
@@ -652,11 +684,12 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
             return False, new_samples, eval_kwargs
 
     @staticmethod
-    def _dropped_twice(hist) -> bool:
+    def _dropped_twice(hist: list[float]) -> bool:
         return len(hist) >= 3 and hist[-1] <= hist[-2] <= hist[-3]
 
-    def process_results(self, results, param_space: Optional[StochasticParameterSpace]=None,
-                        chaos_results: Optional[List[Optional[ot.FunctionalChaosResult]]]=None, *args, **kwargs) -> list[EvaluationOutput]:
+    def process_results(self, results: Any, param_space: Optional[StochasticParameterSpace] = None,
+                        chaos_results: Optional[List[Optional[ot.FunctionalChaosResult]]] = None,
+                        *args: Any, **kwargs: Any) -> list[EvaluationOutput]:
 
         if param_space is None or chaos_results is None:
             raise ValueError('param_space and results are required')
