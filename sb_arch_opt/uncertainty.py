@@ -533,7 +533,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
 
     def __init__(self, init_degree: int = 1, threshold: float = 0.95,
                  n_metamodel_samples: int = 10000, hyperbolic_trunc: bool = False, max_degree: int = 30,
-                 cap_ratio: Optional[float] = 10, q_early_stop: bool = True, **kwargs: Any) -> None:
+                 cap_ratio: Optional[float] = 10, q_early_stop: bool = True, max_samples: Optional[int] = None, **kwargs) -> None:
         self.init_degree = init_degree
         self.threshold = threshold
         self.n_metamodel_samples = n_metamodel_samples
@@ -541,6 +541,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         self.cap_ratio = cap_ratio
         self.q_early_stop = q_early_stop
         self.max_degree = max_degree
+        self.max_samples = max_samples
 
         self._q_norms: list[float] = [0.4, 0.5, 0.6, 0.75, 1.0]
 
@@ -690,8 +691,9 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                                            chaos_results=chaos_results, qs=qs)
 
         converged = bool(np.all(r2_array >= self.threshold))
+        max_samples = self.max_samples if self.max_samples else np.inf
 
-        if converged:
+        if converged or x_train.getSize() >= max_samples:
             return True, x_train, eval_kwargs
         else:
             n_tot = x_train.getSize() + self.n_add
