@@ -210,11 +210,11 @@ class StochasticOutput:
         return self.mean - np.sign(direction) * k * self.std
 
     def reduce_samples(self, n_keep: int) -> np.ndarray:
-        samples = self.samples
+        samples = np.sort(self.samples)
         if n_keep <= 0 or samples.size == 0:
             return np.empty(0)
         if samples.size <= n_keep:
-            return np.sort(samples)
+            return samples
         return np.quantile(samples, (np.arange(n_keep) + 0.5) / n_keep)
 
     def __repr__(self) -> str:
@@ -349,10 +349,7 @@ class UQMethod:
         if n_evaluations <= 0:
             raise ValueError('n_evaluations must be positive')
 
-        # Reseed before every draw so the same realizations are reproduced across calls (common random numbers);
-        # leave the generator alone when seed is None so repeated calls draw new samples.
-        if self.seed is not None:
-            ot.RandomGenerator.SetSeed(self.seed)
+        ot.RandomGenerator.SetSeed(self.seed)
         return self._draw_samples(param_space, n_evaluations)
 
     @staticmethod
