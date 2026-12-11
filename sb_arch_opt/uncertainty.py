@@ -157,18 +157,19 @@ class StochasticOutput:
     :param dist: the output distribution for the specific objective or constraint.
     """
 
-    def __init__(self, dist: ot.Distribution, samples: np.ndarray,
+    def __init__(self, ks: ot.KernelSmoothing, output_samples: ot.Sample,
                  method_results: Any = None, r2: Optional[float] = None, q2: Optional[float] = None, n_uq_evals: Optional[int] = None) -> None:
         check_dependency()
-        self.dist = dist
-        self.samples = samples
+        self.samples = np.asarray(output_samples, dtype=np.float32).ravel()
+        self.dist = ks.build(output_samples)
+        self.bandwidth = float(ks.getBandwidth()[0])
         self.method_results = method_results
         self.r2 = r2
         self.q2 = q2
         self.n_uq_evals = n_uq_evals
 
     @staticmethod
-    def build_distribution(output_samples: ot.Sample) -> Union[ot.Distribution, float]:
+    def build_distribution(output_samples: ot.Sample) -> Union[ot.KernelSmoothing, float]:
         values = np.asarray(output_samples, dtype=float).ravel()
 
         if values.size == 0 or not np.all(np.isfinite(values)):
@@ -178,7 +179,7 @@ class StochasticOutput:
         if std <= 1e-12*max(abs(mean), 1.):
             return mean
         else:
-            return ot.KernelSmoothing().build(output_samples)
+            return ot.KernelSmoothing()
 
     @classmethod
     def from_output_samples(cls, output_samples: ot.Sample, method_results: Any = None,
@@ -189,11 +190,10 @@ class StochasticOutput:
         a float value is returned to represent deterministic output. If any
         sample is nan, np.nan is returned.
         """
-        values = np.asarray(output_samples, dtype=float).ravel()
-        dist = cls.build_distribution(output_samples)
-        if isinstance(dist, float):
-            return dist
-        return cls(dist=dist, samples=values, method_results=method_results, r2=r2, q2=q2, n_uq_evals=n_uq_evals)
+        ks = cls.build_distribution(output_samples)
+        if isinstance(ks, float | int):
+            return float(ks)
+        return cls(ks=ks, output_samples=output_samples, method_results=method_results, r2=r2, q2=q2, n_uq_evals=n_uq_evals)
 
     @property
     def mean(self) -> float:
@@ -208,6 +208,14 @@ class StochasticOutput:
 
     def margin(self, k: float = 1.645, direction: int =-1) -> float:
         return self.mean - np.sign(direction) * k * self.std
+
+    def reduce_samples(self, n_keep: int) -> np.ndarray:
+        samples = self.samples
+        if n_keep <= 0 or samples.size == 0:
+            return np.empty(0)
+        if samples.size <= n_keep:
+            return np.sort(samples)
+        return np.quantile(samples, (np.arange(n_keep) + 0.5) / n_keep)
 
     def __repr__(self) -> str:
         return f"(mean = {self.mean:.4g}, sigma = {self.std:.4g})"
