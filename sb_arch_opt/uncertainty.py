@@ -210,11 +210,11 @@ class StochasticOutput:
         return self.mean - np.sign(direction) * k * self.std
 
     def reduce_samples(self, n_keep: int) -> np.ndarray:
-        samples = self.samples
+        samples = np.sort(self.samples)
         if n_keep <= 0 or samples.size == 0:
             return np.empty(0)
         if samples.size <= n_keep:
-            return np.sort(samples)
+            return samples
         return np.quantile(samples, (np.arange(n_keep) + 0.5) / n_keep)
 
     def __repr__(self) -> str:
