@@ -894,6 +894,11 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
 
         return False, np.array(infill), eval_kwargs
 
+    @staticmethod
+    def _compute_q2(gp_result: ot.GaussianProcessRegressionResult) -> float:
+        """Analytical leave-one-out Q² (covariance parameters fitted on all training data)"""
+        return float(otexp.GaussianProcessRegressionCrossValidation(gp_result).computeR2Score()[0])
+
     def process_results(self, results: Any, *args,
                         input_samples: Any = None,
                         gp_results: Optional[List[Optional[ot.GaussianProcessRegressionResult]]] = None,
@@ -913,7 +918,7 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
 
         outputs = []
         for i, gp_result in enumerate(gp_results):
-            r2 = None
+            r2, q2 = None, None
             y_obj = ot.Sample(y_train[:, i].reshape((-1, 1)))
             # Failed or unfitted responses: the raw values are returned (nan values fail the design point as usual)
             if gp_result is None:
@@ -924,8 +929,12 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
                     r2 = self._compute_r2(gp_result, x_train, y_obj)
                 except:
                     r2 = None
+                try:
+                    q2 = self._compute_q2(gp_result)
+                except:
+                    q2 = None
 
-            outputs.append(StochasticOutput.from_output_samples(output_samples, gp_result, r2=r2,
+            outputs.append(StochasticOutput.from_output_samples(output_samples, gp_result, r2=r2, q2=q2,
                                                                 n_uq_evals=x_train.getSize()))
         return outputs
 

@@ -352,6 +352,7 @@ def test_adaptive_gp_process_results():
     assert len(outputs) == 3
     assert all(isinstance(output, StochasticOutput) for output in outputs[:2])
     assert all(output.r2 == pytest.approx(1., abs=1e-3) for output in outputs[:2])
+    assert all(0.5 < output.q2 <= 1. for output in outputs[:2])  # leave-one-out
     assert outputs[1].mean == pytest.approx(0., abs=.1)
     assert outputs[2] == 1.
 
