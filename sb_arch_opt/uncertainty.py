@@ -894,6 +894,30 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
 
         return False, np.array(infill), eval_kwargs
 
+    def reliability_check(self, x_test: np.ndarray, y_test: np.ndarray,
+                          gp_results: List[Optional[ot.GaussianProcessRegressionResult]]) -> List[Optional[dict]]:
+        """
+        Compare the GP classification of the event y >= T against true responses (e.g. a large Monte Carlo sample of
+        the input distribution): exceedance probabilities and the fraction of misclassified test points per response.
+        Responses without GP or threshold give None.
+        """
+        x_test = ot.Sample(np.asarray(x_test, dtype=float))
+        y_test = np.asarray(y_test, dtype=float).reshape(x_test.getSize(), -1)
+        thresholds = self._get_thresholds(y_test.shape[1])
+
+        checks = []
+        for j, gp_result in enumerate(gp_results):
+            if gp_result is None or thresholds[j] is None:
+                checks.append(None)
+                continue
+            is_ref = y_test[:, j] >= thresholds[j]
+            is_gp = np.asarray(gp_result.getMetaModel()(x_test))[:, 0] >= thresholds[j]
+            pf_ref, pf_gp = float(np.mean(is_ref)), float(np.mean(is_gp))
+            checks.append(dict(pf_ref=pf_ref, pf_gp=pf_gp,
+                               pf_rel_error=abs(pf_gp - pf_ref) / pf_ref if pf_ref > 0 else np.nan,
+                               misclassification=float(np.mean(is_ref != is_gp))))
+        return checks
+
     @staticmethod
     def _compute_q2(gp_result: ot.GaussianProcessRegressionResult) -> float:
         """Analytical leave-one-out Q² (covariance parameters fitted on all training data)"""

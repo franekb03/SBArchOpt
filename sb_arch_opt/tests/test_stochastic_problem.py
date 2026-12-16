@@ -360,3 +360,20 @@ def test_adaptive_gp_process_results():
     outputs = uq.process_results(func(samples), input_samples=samples, param_space=space,
                                  gp_results=state['gp_results'])
     assert len(outputs) == 3
+
+
+def test_adaptive_gp_reliability_check():
+    uq = AdaptiveGaussianProcess(thresholds=[3., None], n_evaluations=20, n_add=2, max_samples=30,
+                                 n_candidates=1000, seed=42)
+    space = make_space(ot.Normal(0., 1.5), ot.Normal(0., 1.5))
+    func = lambda x: np.column_stack([x[:, 0] ** 2 + x[:, 1], x[:, 0] - x[:, 1]])
+
+    _, state, _ = _adaptive_gp_loop(uq, space, func)
+    x_test = space.get_random_samples(10000)
+    check, no_threshold = uq.reliability_check(x_test, func(x_test), state['gp_results'])
+
+    assert no_threshold is None
+    assert check['pf_ref'] == pytest.approx(np.mean(func(x_test)[:, 0] >= 3.))
+    assert check['pf_rel_error'] < .1
+    assert check['misclassification'] < .01
+
