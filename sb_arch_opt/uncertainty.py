@@ -31,6 +31,7 @@ from typing import List, Optional, Union, Any
 
 try:
     import openturns as ot
+    import openturns.experimental as otexp
     HAS_UNCERTAINTY = True
 except ImportError:
     HAS_UNCERTAINTY = False
@@ -43,7 +44,8 @@ def check_dependency() -> None:
 
 
 __all__ = ['Scalarization', 'Mean', 'Margin', 'Quantile', 'StochasticParameter', 'StochasticParameterSpace',
-           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput', 'AdaptivePolynomialChaos', 'HAS_UNCERTAINTY', 'check_dependency']
+           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput', 'AdaptivePolynomialChaos',
+           'AdaptiveGaussianProcess', 'HAS_UNCERTAINTY', 'check_dependency']
 
 EvaluationOutput = Union['StochasticOutput', float]
 """Output either distribution or numeric value."""
@@ -753,3 +755,179 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
 
     def __repr__(self) -> str:
         return 'Adaptive Polynomial Chaos Expansion'
+
+
+class AdaptiveGaussianProcess(AdaptiveUQMethod):
+    """
+    Adaptive Gaussian process (GP) surrogate enriched by active learning, following the OpenTURNS active learning
+    reliability example: a GP (Matern covariance, constant trend) is fitted per response, Monte Carlo candidates are
+    scored with the Generalized Max Min (GMM) criterion (`otexp.ActiveLearningGMMFunction`), and the best candidates
+    are returned as infill points.
+
+    Enrichment is incremental: when not converged, `train_and_validate` returns only the new infill points; the next call
+    receives the samples and responses of those infill points only, which are appended to the training data kept in
+    `eval_kwargs` (`x_train`, `y_train`).
+
+    :param thresholds: reliability threshold T per response (or one value for all); GMM only scores candidates whose
+                       predicted response is closest to T. A response with threshold None is fitted but not learned
+    :param output_quantile: quantile level of |m(x) - T| used to prefilter the candidates
+    :param learning_threshold: learning converges once the maximum GMM value drops to this value
+    :param n_candidates: number of Monte Carlo candidates drawn from the input distribution per iteration
+    :param n_metamodel_samples: number of cheap evaluations of the trained model used to obtain the statistics
+    :param max_samples: maximum number of expensive evaluations per design point
+    :param covariance_model: GP covariance model; defaults to `ot.MaternModel(n_parameters)`
+    """
+
+    def __init__(self, thresholds: Union[Optional[float], List[Optional[float]]], output_quantile: float = 0.1,
+                 learning_threshold: float = 1e-10, n_candidates: int = 10000, n_metamodel_samples: int = 10000,
+                 max_samples: Optional[int] = None, covariance_model: Optional[ot.CovarianceModel] = None,
+                 **kwargs) -> None:
+        self.thresholds = thresholds
+        self.output_quantile = output_quantile
+        self.learning_threshold = learning_threshold
+        self.n_candidates = n_candidates
+        self.n_metamodel_samples = n_metamodel_samples
+        self.max_samples = max_samples
+        self.covariance_model = covariance_model
+        super().__init__(**kwargs)
+
+    @property
+    def eval_kwargs(self) -> dict[str, Any]:
+        return dict(x_train=None, y_train=None, gp_results=None, converged=None)
+
+    def _get_thresholds(self, n_obj: int) -> List[Optional[float]]:
+        if self.thresholds is None or np.isscalar(self.thresholds):
+            return [self.thresholds] * n_obj
+        if len(self.thresholds) != n_obj:
+            raise ValueError(f'Expected {n_obj} thresholds, got {len(self.thresholds)}')
+        return list(self.thresholds)
+
+    def _fit(self, x_train: ot.Sample, y_obj: ot.Sample) -> Optional[ot.GaussianProcessRegressionResult]:
+        """Fit the GP hyperparameters, then condition the GP on the training data"""
+        try:
+            dim = x_train.getDimension()
+            covariance_model = ot.MaternModel(dim) if self.covariance_model is None else self.covariance_model
+            basis = ot.ConstantBasisFactory(dim).build()
+            fitter = ot.GaussianProcessFitter(x_train, y_obj, covariance_model, basis)
+            fitter.run()
+            algorithm = ot.GaussianProcessRegression(fitter.getResult())
+            algorithm.run()
+            return algorithm.getResult()
+        except Exception:
+            return None
+
+    def _criterion(self, param_space: StochasticParameterSpace, gp_result: ot.GaussianProcessRegressionResult,
+                   threshold: float) -> otexp.ActiveLearningReliabilityFunction:
+        criterion = otexp.ActiveLearningReliabilityFunction(otexp.ActiveLearningGMMFunction(
+            threshold, self.learning_threshold, param_space.joint_dist, self.output_quantile))
+        criterion.setGaussianProcessRegression(gp_result)
+        return criterion
+
+    def train_and_validate(self, samples: Union[np.ndarray, ot.Sample], outputs: Union[np.ndarray, ot.Sample],
+                           param_space: StochasticParameterSpace,
+                           x_train: Optional[np.ndarray] = None, y_train: Optional[np.ndarray] = None,
+                           gp_results: Optional[List[Optional[ot.GaussianProcessRegressionResult]]] = None,
+                           converged: Optional[np.ndarray] = None,
+                           ) -> tuple[bool, np.ndarray, dict[str, Any]]:
+        samples = np.asarray(samples, dtype=float)
+        outputs = np.asarray(outputs, dtype=float).reshape(len(samples), -1)
+
+        # Append the responses of the infill points to the training data of the previous run
+        if x_train is not None and y_train is not None:
+            samples = np.vstack([np.asarray(x_train, dtype=float), samples])
+            outputs = np.vstack([np.asarray(y_train, dtype=float), outputs])
+        x_sample = ot.Sample(samples)
+        n_obj = outputs.shape[1]
+        thresholds = self._get_thresholds(n_obj)
+
+        if converged is None or len(converged) != n_obj:
+            converged = np.zeros(n_obj, dtype=bool)
+        converged = np.asarray(converged, dtype=bool).copy()
+
+        # Candidates for the infill criterion, reproducible but different in every iteration
+        if self.seed is not None:
+            ot.RandomGenerator.SetSeed(self.seed + len(samples))
+        candidates = ot.Sample(param_space.get_random_samples(self.n_candidates))
+
+        # Fit the GP of each response and check the learning convergence
+        gp_results, criteria = [None] * n_obj, {}
+        for j in range(n_obj):
+            y_obj = outputs[:, j]
+
+            # nan policy
+            if not np.all(np.isfinite(y_obj)):
+                converged[j] = True
+                continue
+
+            # A constant response has no GP to fit: the raw values are used
+            if np.ptp(y_obj) > 0:
+                gp_results[j] = self._fit(x_sample, ot.Sample(y_obj.reshape(-1, 1)))
+            # Responses that cannot be fitted (e.g. constant) or learned (no threshold) need no infill
+            if gp_results[j] is None or thresholds[j] is None:
+                converged[j] = True
+            if converged[j]:
+                continue
+
+            criterion = self._criterion(param_space, gp_results[j], thresholds[j])
+            if criterion.checkConvergenceLearning(criterion(candidates, x_sample)):
+                converged[j] = True
+            else:
+                criteria[j] = criterion
+
+        eval_kwargs: dict[str, Any] = dict(x_train=samples, y_train=outputs, gp_results=gp_results,
+                                           converged=converged)
+
+        max_samples = self.max_samples if self.max_samples else np.inf
+        n_add = int(min(self.n_add, max_samples - len(samples)))
+        if len(criteria) == 0 or n_add <= 0:
+            return True, samples, eval_kwargs
+
+        # Select the infill points one by one, cycling over the responses that are still learning; each selected point
+        # is added to the design of experiments so the next GMM evaluation moves away from it
+        doe, infill = ot.Sample(x_sample), ot.Sample(0, x_sample.getDimension())
+        learning = list(criteria.values())
+        for i in range(n_add):
+            criterion = learning[i % len(learning)]
+            point = criterion.getInfillSample(candidates, criterion(candidates, doe))
+            doe.add(point)
+            infill.add(point)
+
+        return False, np.array(infill), eval_kwargs
+
+    def process_results(self, results: Any, *args,
+                        input_samples: Any = None,
+                        gp_results: Optional[List[Optional[ot.GaussianProcessRegressionResult]]] = None,
+                        param_space: Optional[StochasticParameterSpace] = None,
+                        x_train: Optional[np.ndarray] = None, y_train: Optional[np.ndarray] = None,
+                        **kwargs) -> list[EvaluationOutput]:
+
+        if param_space is None or gp_results is None or (input_samples is None and x_train is None):
+            raise ValueError('Missing functional parameters')
+
+        # The full training data is kept in the state; fall back to the given samples and results
+        if x_train is None or y_train is None:
+            x_train, y_train = input_samples, results
+        x_train = ot.Sample(np.asarray(x_train, dtype=float))
+        y_train = np.asarray(y_train, dtype=float).reshape(x_train.getSize(), -1)
+        metamodel_input = self.get_val_samples(param_space, self.n_metamodel_samples)
+
+        outputs = []
+        for i, gp_result in enumerate(gp_results):
+            r2 = None
+            y_obj = ot.Sample(y_train[:, i].reshape((-1, 1)))
+            # Failed or unfitted responses: the raw values are returned (nan values fail the design point as usual)
+            if gp_result is None:
+                output_samples = y_obj
+            else:
+                output_samples = gp_result.getMetaModel()(metamodel_input)
+                try:
+                    r2 = self._compute_r2(gp_result, x_train, y_obj)
+                except:
+                    r2 = None
+
+            outputs.append(StochasticOutput.from_output_samples(output_samples, gp_result, r2=r2,
+                                                                n_uq_evals=x_train.getSize()))
+        return outputs
+
+    def __repr__(self) -> str:
+        return 'Adaptive Gaussian Process'

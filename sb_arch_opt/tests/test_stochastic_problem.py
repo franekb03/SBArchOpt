@@ -304,3 +304,58 @@ def test_sequence():
     assert samples.shape == (50, 2)
     assert samples2.shape == (70, 2)
     assert np.allclose(samples, samples2[:50])
+
+def _adaptive_gp_loop(uq, space, func):
+    samples = uq.get_samples(space)
+    state = uq.eval_kwargs
+    n_evaluated = 0
+    while True:
+        responses = func(samples)
+        n_evaluated += len(samples)
+        converged, samples, state = uq.train_and_validate(samples, responses, space, **state)
+        if converged:
+            return samples, state, n_evaluated
+
+
+def test_adaptive_gp_enriches_with_infill_points_only():
+    uq = AdaptiveGaussianProcess(thresholds=[3., None], n_evaluations=10, n_add=3, max_samples=19,
+                                 n_candidates=1000, seed=42)
+    space = make_space(ot.Normal(0., 1.5), ot.Normal(0., 1.5))
+    func = lambda x: np.column_stack([x[:, 0] ** 2 + x[:, 1], x[:, 0] - x[:, 1]])
+
+    initial = uq.get_samples(space)
+    converged, infill, state = uq.train_and_validate(initial, func(initial), space, **uq.eval_kwargs)
+    assert not converged
+    assert infill.shape == (3, 2)
+    assert state['converged'].tolist() == [False, True]  # no threshold: fitted, not learned
+
+    # Only the responses of the infill points are provided; the training data is kept in the state
+    converged, infill2, state = uq.train_and_validate(infill, func(infill), space, **state)
+    assert state['x_train'].shape == (13, 2)
+    assert np.allclose(state['x_train'][:10], initial)
+    assert np.allclose(state['x_train'][10:], infill)
+
+    samples, state, n_evaluated = _adaptive_gp_loop(uq, space, func)
+    assert len(samples) == n_evaluated == 19  # stopped by max_samples, last enrichment trimmed
+
+
+def test_adaptive_gp_process_results():
+    uq = AdaptiveGaussianProcess(thresholds=3., n_evaluations=20, n_add=2, max_samples=24, n_candidates=1000,
+                                 n_metamodel_samples=1000, seed=42)
+    space = make_space(ot.Normal(0., 1.), ot.Normal(0., 1.))
+    func = lambda x: np.column_stack([x[:, 0] ** 2 + x[:, 1], 3 * x[:, 1] - x[:, 0], np.ones(len(x))])
+
+    samples, state, _ = _adaptive_gp_loop(uq, space, func)
+    assert state['gp_results'][2] is None  # constant response cannot be fitted
+
+    outputs = uq.process_results(None, input_samples=samples, param_space=space, **state)
+    assert len(outputs) == 3
+    assert all(isinstance(output, StochasticOutput) for output in outputs[:2])
+    assert all(output.r2 == pytest.approx(1., abs=1e-3) for output in outputs[:2])
+    assert outputs[1].mean == pytest.approx(0., abs=.1)
+    assert outputs[2] == 1.
+
+    # Without the state's training data, the given samples and results are used
+    outputs = uq.process_results(func(samples), input_samples=samples, param_space=space,
+                                 gp_results=state['gp_results'])
+    assert len(outputs) == 3
