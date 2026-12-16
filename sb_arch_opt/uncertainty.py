@@ -776,13 +776,16 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
     :param n_metamodel_samples: number of cheap evaluations of the trained model used to obtain the statistics
     :param max_samples: maximum number of expensive evaluations per design point
     :param covariance_model: GP covariance model; defaults to `ot.MaternModel(n_parameters)`
+    :param doe_quantile: the initial design is an LHS of uniform distributions spanning the [q, 1-q] quantiles of each
+                         marginal (as in the OpenTURNS example), so the tails are covered
     """
 
     def __init__(self, thresholds: Union[Optional[float], List[Optional[float]]], output_quantile: float = 0.1,
                  learning_threshold: float = 1e-10, n_candidates: int = 10000, n_metamodel_samples: int = 10000,
                  max_samples: Optional[int] = None, covariance_model: Optional[ot.CovarianceModel] = None,
-                 **kwargs) -> None:
+                 doe_quantile: float = 1e-4, **kwargs) -> None:
         self.thresholds = thresholds
+        self.doe_quantile = doe_quantile
         self.output_quantile = output_quantile
         self.learning_threshold = learning_threshold
         self.n_candidates = n_candidates
@@ -794,6 +797,14 @@ class AdaptiveGaussianProcess(AdaptiveUQMethod):
     @property
     def eval_kwargs(self) -> dict[str, Any]:
         return dict(x_train=None, y_train=None, gp_results=None, converged=None)
+
+    def _draw_samples(self, param_space: StochasticParameterSpace, n_evaluations: int) -> np.ndarray:
+        """LHS of a uniform box covering the input distribution"""
+        dist = param_space.joint_dist
+        box = [ot.Uniform(dist.getMarginal(i).computeQuantile(self.doe_quantile)[0],
+                          dist.getMarginal(i).computeQuantile(1 - self.doe_quantile)[0])
+               for i in range(dist.getDimension())]
+        return np.array(ot.LHSExperiment(ot.JointDistribution(box), n_evaluations).generate())
 
     def _get_thresholds(self, n_obj: int) -> List[Optional[float]]:
         if self.thresholds is None or np.isscalar(self.thresholds):
