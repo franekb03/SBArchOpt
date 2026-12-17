@@ -43,7 +43,8 @@ def check_dependency() -> None:
 
 
 __all__ = ['Scalarization', 'Mean', 'Margin', 'Quantile', 'StochasticParameter', 'StochasticParameterSpace',
-           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput', 'AdaptivePolynomialChaos', 'HAS_UNCERTAINTY', 'check_dependency']
+           'StochasticOutput', 'UQMethod', 'MonteCarlo', 'PolynomialChaos', 'EvaluationOutput',
+           'AdaptiveUQMethod', 'AdaptivePolynomialChaos', 'HAS_UNCERTAINTY', 'check_dependency']
 
 EvaluationOutput = Union['StochasticOutput', float]
 """Output either distribution or numeric value."""
@@ -158,8 +159,14 @@ class StochasticOutput:
     """
 
     def __init__(self, ks: ot.KernelSmoothing, output_samples: ot.Sample,
-                 method_results: Any = None, r2: Optional[float] = None, q2: Optional[float] = None, n_uq_evals: Optional[int] = None) -> None:
+                 method_results: Any = None, r2: Optional[float] = None, q2: Optional[float] = None, n_uq_evals: Optional[int] = None,
+                 nan_tolerance_ratio: Optional[float] = None) -> None:
         check_dependency()
+        if nan_tolerance_ratio is not None:
+            if nan_tolerance_ratio < 0 or nan_tolerance_ratio > 1.0:
+                raise ValueError('nan_tolerance_ratio must be between 0 and 1. Set to None if design point shall fail for any nan samples.')
+        else:
+            nan_tolerance_ratio = 0.0
         self.samples = np.asarray(output_samples, dtype=np.float32).ravel()
         self.dist = ks.build(output_samples)
         self.bandwidth = float(ks.getBandwidth()[0])
@@ -167,14 +174,20 @@ class StochasticOutput:
         self.r2 = r2
         self.q2 = q2
         self.n_uq_evals = n_uq_evals
+        self.nan_tolerance_ratio = nan_tolerance_ratio
 
     @staticmethod
-    def build_distribution(output_samples: ot.Sample) -> Union[ot.KernelSmoothing, float]:
+    def build_distribution(output_samples: ot.Sample, nan_tolerance_ratio: Optional[float] = None) -> Union[ot.KernelSmoothing, float]:
         values = np.asarray(output_samples, dtype=float).ravel()
+        nan_tolerance_ratio = 0.0 if nan_tolerance_ratio is None else nan_tolerance_ratio
 
-        if values.size == 0 or not np.all(np.isfinite(values)):
+        is_valid = np.isfinite(values)
+        if not is_valid.any():
+            return np.nan
+        if 1. - is_valid.mean() > nan_tolerance_ratio:
             return np.nan
 
+        values = values[is_valid]
         mean, std = float(np.mean(values)), float(np.std(values))
         if std <= 1e-12*max(abs(mean), 1.):
             return mean
@@ -183,17 +196,18 @@ class StochasticOutput:
 
     @classmethod
     def from_output_samples(cls, output_samples: ot.Sample, method_results: Any = None,
-                            r2: Optional[float] = None, q2: Optional[float] = None, n_uq_evals: Optional[int] = None) -> EvaluationOutput:
+                            r2: Optional[float] = None, q2: Optional[float] = None, n_uq_evals: Optional[int] = None,
+                            nan_tolerance_ratio: Optional[float] = None) -> EvaluationOutput:
         """
         Construct the object from evaluation output samples of a single objective or constraint.
         If the variance of the provided samples is statistically insignificant,
         a float value is returned to represent deterministic output. If any
         sample is nan, np.nan is returned.
         """
-        ks = cls.build_distribution(output_samples)
+        ks = cls.build_distribution(output_samples, nan_tolerance_ratio)
         if isinstance(ks, float | int):
             return float(ks)
-        return cls(ks=ks, output_samples=output_samples, method_results=method_results, r2=r2, q2=q2, n_uq_evals=n_uq_evals)
+        return cls(ks=ks, output_samples=output_samples, method_results=method_results, r2=r2, q2=q2, n_uq_evals=n_uq_evals, nan_tolerance_ratio=nan_tolerance_ratio)
 
     @property
     def mean(self) -> float:
@@ -318,29 +332,41 @@ class UQMethod:
     """
 
     def __init__(self, n_evaluations: Optional[int] = None, seed: Optional[int] = 42,
-                 validate_results: bool = False, k_folds: Optional[int] = None, k: Optional[int] = None) -> None:
+                 validate_results: bool = False, k_folds: Optional[int] = None, samples_per_dim: Optional[int] = None,
+                 nan_tolerance_ratio: Optional[float] = None) -> None:
         check_dependency()
         if n_evaluations is not None and n_evaluations <= 0:
             raise ValueError('n_evaluations must be specified: it is the number of expensive evaluations '
                              'per design point')
+        if nan_tolerance_ratio is not None:
+            if nan_tolerance_ratio < 0 or nan_tolerance_ratio > 1.0:
+                raise ValueError('nan_tolerance_ratio must be between 0 and 1. Set to None if design point shall fail for any nan samples.')
+        else:
+            nan_tolerance_ratio = 0.0
         self.n_evaluations = n_evaluations
         self.seed = seed
         self.validate_results = validate_results
         self.k_folds = k_folds
-        self.k = k
+        self.samples_per_dim = samples_per_dim
+        self.nan_tolerance_ratio = nan_tolerance_ratio
 
     @property
     def adaptive_uq_method(self) -> bool:
         return False
 
+    @property
+    def eval_kwargs(self) -> dict[str, Any]:
+        """State that the evaluation loop carries between the training/validation rounds, empty for a non-adaptive method"""
+        return {}
+
     def n_adaptive_samples(self, *args, **kwargs) -> int:
-        raise NotImplementedError
+        raise NotImplementedError(f'{self.__class__.__name__} is not an adaptive UQ method: '
+                                  f'n_evaluations must be specified')
 
     def get_samples(self, param_space: StochasticParameterSpace, n_evaluations: Optional[int] = None) -> np.ndarray:
         """
         Get samples from the joint distribution provided by the param_space. Every draw reseeds the generator to
-        `self.seed`, so the same realizations are reproduced across calls (common random numbers); set `seed=None`
-        to draw different ones.
+        `self.seed`, so the same realizations are reproduced across calls.
         """
         if n_evaluations is None:
             n_evaluations = self.n_evaluations
@@ -359,6 +385,7 @@ class UQMethod:
 
     @staticmethod
     def _compute_r2(chaos_result: ot.FunctionalChaosResult, x_train: ot.Sample, y_train: ot.Sample) -> float:
+        """Compute the accuracy of surrogate on the training set"""
         model = chaos_result.getMetaModel()
         val_train = ot.MetaModelValidation(y_train, model(x_train))
         r2_train = val_train.computeR2Score()
@@ -367,6 +394,7 @@ class UQMethod:
     @staticmethod
     def _cross_validate(chaos_result: ot.FunctionalChaosResult, x_train: ot.Sample,
                         k_folds: Optional[int] = None) -> float:
+        """Estimate the surrogate model's accuracy using k-fold cross-validation."""
         if k_folds is None:
             val_loo = ot.FunctionalChaosValidation(chaos_result)
             q2_loo = val_loo.computeR2Score()
@@ -380,6 +408,15 @@ class UQMethod:
         """
         Turn the responses of one design point (an n_samples x (n_obj+n_ieq_constr+n_eq_constr) matrix) into the
         list of EvaluationOutput objects.
+        """
+        raise NotImplementedError
+
+    def train_and_validate(self, samples: Union[np.ndarray, ot.Sample], outputs: Union[np.ndarray, ot.Sample],
+                           param_space: StochasticParameterSpace,
+                           *args, **kwargs
+                           ) -> tuple[bool, Union[ot.Sample, np.ndarray], dict[str, Any]]:
+        """
+        Adaptive training and validation used for AdaptiveUQMethod
         """
         raise NotImplementedError
 
@@ -404,7 +441,7 @@ class MonteCarlo(UQMethod):
         results = np.asarray(results, dtype=float)
 
         sample = ot.Sample(results)
-        outputs = [StochasticOutput.from_output_samples(sample[:, i], n_uq_evals=sample.getSize()) for i in range(results.shape[1])]
+        outputs = [StochasticOutput.from_output_samples(sample[:, i], n_uq_evals=sample.getSize(), nan_tolerance_ratio=self.nan_tolerance_ratio) for i in range(results.shape[1])]
         return outputs
 
     def __repr__(self) -> str:
@@ -429,9 +466,9 @@ class PolynomialChaos(UQMethod):
         super().__init__(**kwargs)
 
     def n_adaptive_samples(self, param_space: StochasticParameterSpace) -> int:
-        if self.k is None:
+        if self.samples_per_dim is None:
             raise RuntimeError("Adaptive sampling requires specifying oversampling ratio for PCE")
-        return self.n_terms(param_space) * self.k
+        return self.n_terms(param_space) * self.samples_per_dim
 
     def n_terms(self, param_space: StochasticParameterSpace) -> int:
         """Number of terms in the expansion, i.e. the minimum number of samples needed to fit it"""
@@ -471,8 +508,6 @@ class PolynomialChaos(UQMethod):
 
         results = np.asarray(results, dtype=float)
 
-        # The design of experiments that was actually evaluated (n_evaluations x n_parameters), and the cheap
-        # metamodel sample used to obtain the output statistics
         x_train = ot.Sample(input_samples)
         metamodel_input = ot.Sample(self.get_samples(param_space, self.n_metamodel_samples))
         n_uq_evals = x_train.getSize()
@@ -483,24 +518,31 @@ class PolynomialChaos(UQMethod):
             y_train = ot.Sample(values.reshape((-1, 1)))
             r2, q2 = None, None
             chaos_result = None
-            if np.all(np.isfinite(values)):
-                algorithm = self._build_algorithm(param_space, x_train, y_train)
+
+            is_valid = np.isfinite(values)
+            nan_ratio = 1. - is_valid.mean()
+            if nan_ratio <= self.nan_tolerance_ratio and is_valid.any():
+                # Fit on finite rows only
+                idx_valid = np.flatnonzero(is_valid).tolist()
+                x_valid, y_valid = x_train.select(idx_valid), y_train.select(idx_valid)
+
+                algorithm = self._build_algorithm(param_space, x_valid, y_valid)
                 algorithm.run()
                 chaos_result = algorithm.getResult()
                 try:
-                    r2 = self._compute_r2(chaos_result, x_train, y_train)
+                    r2 = self._compute_r2(chaos_result, x_valid, x_valid)
                 except:
                     r2 = None
 
                 if self.validate_results:
                     try:
-                        q2 = self._cross_validate(chaos_result, x_train, self.k_folds)
+                        q2 = self._cross_validate(chaos_result, x_valid, self.k_folds)
                     except:
                         q2 = None
 
-            # Failed evaluations cannot be fitted: the raw values are returned so the design point fails as usual
+            # Failed evaluations cannot be fitted: the raw values are returned
             output_samples = y_train if chaos_result is None else chaos_result.getMetaModel()(metamodel_input)
-            outputs.append(StochasticOutput.from_output_samples(output_samples, chaos_result, r2=r2, q2=q2, n_uq_evals=n_uq_evals))
+            outputs.append(StochasticOutput.from_output_samples(output_samples, chaos_result, r2=r2, q2=q2, n_uq_evals=n_uq_evals, nan_tolerance_ratio=self.nan_tolerance_ratio))
         return outputs
 
     def __repr__(self) -> str:
@@ -631,7 +673,6 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
 
         # Helpers
         q_values = np.sort(np.asarray(self.q_norms, dtype=float))
-        max_size = np.inf if self.cap_ratio is None else self.cap_ratio * n_samples
         sizes: dict[tuple[int, float], int] = {}
 
         def size_of(p: int, q: float) -> int:
@@ -643,9 +684,10 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
         # Degree and q sweep per metric
         for j in range(n_obj):
             y_obj = y_train.getMarginal(j)
+            is_valid = np.isfinite(np.asarray(y_obj)).all(axis=1)
 
             # nan policy
-            if not np.all(np.isfinite(np.asarray(y_obj))):
+            if (1. - is_valid.mean()) > self.nan_tolerance_ratio or not is_valid.any():
                 r2_array[j] = 1.0
                 chaos_results[j] = None
                 continue
@@ -653,6 +695,12 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
             # converged in earlier round
             if r2_array[j] >= self.threshold:
                 continue
+
+            # Filter out nan rows
+            idx_valid = np.flatnonzero(is_valid).tolist()
+            x_obj = x_train.select(idx_valid)
+            y_obj = y_obj.select(idx_valid)
+            max_size = np.inf if self.cap_ratio is None else self.cap_ratio * len(idx_valid)
 
             # Reuse results from previous run
             start = int(np.clip(degrees[j], self.init_degree, self.max_degree))
@@ -672,7 +720,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                         continue
 
                     prev_size = size
-                    q2, result = self._fit(param_space, x_train, y_obj, degree, q)
+                    q2, result = self._fit(param_space, x_obj, y_obj, degree, q)
                     q_hist.append(q2)
 
                     best_q2_p = max(best_q2_p, q2)
@@ -739,8 +787,9 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                 output_samples = chaos_result.getMetaModel()(metamodel_input)
                 try:
                     values = results[:, i]
-                    y_train = ot.Sample(values.reshape((-1, 1)))
-                    r2 = self._compute_r2(chaos_result, input_samples, y_train)
+                    idx_valid = np.flatnonzero(np.isfinite(values)).tolist()
+                    y_train = ot.Sample(values[idx_valid].reshape((-1, 1)))
+                    r2 = self._compute_r2(chaos_result, input_samples.select(idx_valid), y_train)
                 except:
                     r2 = None
                 try:
@@ -748,7 +797,7 @@ class AdaptivePolynomialChaos(AdaptiveUQMethod):
                 except:
                     q2 = None
 
-            outputs.append(StochasticOutput.from_output_samples(output_samples, chaos_result, r2=r2, q2=q2, n_uq_evals=input_samples.getSize()))
+            outputs.append(StochasticOutput.from_output_samples(output_samples, chaos_result, r2=r2, q2=q2, n_uq_evals=input_samples.getSize(), nan_tolerance_ratio=self.nan_tolerance_ratio))
         return outputs
 
     def __repr__(self) -> str:
