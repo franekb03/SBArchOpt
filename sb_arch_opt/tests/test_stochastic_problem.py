@@ -349,3 +349,126 @@ def test_adaptive_pce_stops_at_the_maximum_number_of_samples():
     assert len(problem.seen_parameters) == 60
     assert np.all(np.isfinite(out['F']))
     assert out['f_stochastic'][0, 0].q2 < 1.0
+
+
+def test_nan_tolerance_ratio_is_validated():
+    assert MonteCarlo(10).nan_tolerance_ratio == 0.  # None: any failed evaluation fails the design point
+    assert MonteCarlo(10, nan_tolerance_ratio=.3).nan_tolerance_ratio == .3
+    for ratio in [-.1, 1.1]:
+        with pytest.raises(ValueError):
+            MonteCarlo(10, nan_tolerance_ratio=ratio)
+        with pytest.raises(ValueError):
+            StochasticOutput.from_output_samples(ot.Sample([[1.], [2.]]), nan_tolerance_ratio=ratio)
+
+
+def test_nan_policy_of_a_stochastic_output():
+    finite = np.array([1., 2., 3., 5., 6., 2.5, 4.])
+    values = np.append(finite, np.nan)  # 1 out of 8 samples failed
+    sample = ot.Sample(values.reshape((-1, 1)))
+
+    # By default, and when the share of failed samples exceeds the tolerance, there is no output
+    assert np.isnan(StochasticOutput.from_output_samples(sample))
+    assert np.isnan(StochasticOutput.from_output_samples(sample, nan_tolerance_ratio=.1))
+
+    # Within the tolerance, the distribution is built from the finite samples only
+    output = StochasticOutput.from_output_samples(sample, nan_tolerance_ratio=.125)
+    assert isinstance(output, StochasticOutput)
+    assert np.all(np.isfinite(output.samples))
+    assert len(output.samples) == len(finite)
+    assert output.mean == pytest.approx(_output(finite).mean)
+    assert output.std == pytest.approx(_output(finite).std)
+
+    # Without any finite sample there is nothing to tolerate
+    all_nan = ot.Sample(np.full((5, 1), np.nan))
+    assert np.isnan(StochasticOutput.from_output_samples(all_nan, nan_tolerance_ratio=1.))
+
+    # The constant-response shortcut also only looks at the finite samples
+    constant = ot.Sample(np.array([[2.], [2.], [np.nan], [2.]]))
+    assert StochasticOutput.from_output_samples(constant, nan_tolerance_ratio=.5) == 2.
+
+
+def _failed_share(problem):
+    # VectorizedProblem(fail=True) fails every realization above 1.02
+    return np.mean(np.asarray(problem.seen_parameters)[:, 0] > 1.02)
+
+
+@pytest.mark.parametrize('uq_factory', [
+    lambda ratio: MonteCarlo(50, seed=42, nan_tolerance_ratio=ratio),
+    lambda ratio: PolynomialChaos(n_evaluations=50, seed=42, nan_tolerance_ratio=ratio),
+    lambda ratio: AdaptivePolynomialChaos(n_evaluations=30, seed=42, nan_tolerance_ratio=ratio),
+], ids=['mc', 'pce', 'adaptive_pce'])
+def test_nan_policy_through_the_problem(uq_factory):
+    x = np.array([[.5, .5]])
+
+    # Find out which share of the evaluations fails for this design
+    probe = VectorizedProblem(uq_method=uq_factory(None), fail=True)
+    out = probe.evaluate(x, return_as_dictionary=True)
+    failed_share = _failed_share(probe)
+    assert 0. < failed_share < .5
+
+    # Default policy: any failed evaluation fails the design point
+    assert np.isnan(out['F'][0, 0])
+    assert probe.get_failed_points(out)[0]
+
+    # Below the share of failed evaluations: the design point still fails
+    problem = VectorizedProblem(uq_method=uq_factory(failed_share / 2), fail=True)
+    out = problem.evaluate(x, return_as_dictionary=True)
+    assert np.isnan(out['F'][0, 0])
+    assert problem.get_failed_points(out)[0]
+
+    # Above it: the statistics are computed from the evaluations that succeeded
+    problem = VectorizedProblem(uq_method=uq_factory(.5), fail=True)
+    out = problem.evaluate(x, return_as_dictionary=True)
+    assert not problem.get_failed_points(out)[0]
+
+    output = out['f_stochastic'][0, 0]
+    assert isinstance(output, StochasticOutput)
+    assert np.all(np.isfinite(output.samples))
+    assert output.nan_tolerance_ratio == .5
+    assert out['F'][0, 0] == pytest.approx(output.mean)
+
+    if isinstance(problem.uq_method, MonteCarlo):
+        # The finite evaluations make up the distribution
+        u = np.asarray(problem.seen_parameters)[:, 0]
+        u = u[u <= 1.02]
+        assert len(output.samples) == len(u)
+        assert output.mean == pytest.approx(np.mean((u - .5)**2 + .25))
+    else:
+        # The expansion is fitted on the finite evaluations (the adaptive one stops at the degree reaching its threshold)
+        assert isinstance(output.method_results, ot.FunctionalChaosResult)
+        assert output.r2 == pytest.approx(1., abs=.01)
+        # The failures censor the upper tail of the parameter, which the expansion extrapolates to
+        u_mean, u_std = 1., .05
+        assert output.mean == pytest.approx((u_mean - .5)**2 + u_std**2 + .25, rel=.01)
+
+
+def test_adaptive_pce_nan_policy_per_response():
+    uq = AdaptivePolynomialChaos(n_evaluations=30, seed=42, nan_tolerance_ratio=.2, max_samples=60)
+    space = make_space(ot.Normal(0., 1.), ot.Normal(0., 1.))
+    samples = uq.get_samples(space)
+
+    exact = samples[:, 0]**2 + samples[:, 1]
+    tolerated = exact.copy()
+    tolerated[::10] = np.nan  # 10% failed
+    not_tolerated = exact.copy()
+    not_tolerated[::3] = np.nan  # 33% failed
+    responses = np.column_stack([exact, tolerated, not_tolerated])
+
+    # The response that cannot be fitted does not keep the others from converging
+    converged, samples_out, state = uq.train_and_validate(samples, responses, space)
+    assert converged
+    assert len(samples_out) == len(samples)
+
+    chaos_results = state['chaos_results']
+    assert chaos_results[0] is not None and chaos_results[1] is not None
+    assert chaos_results[2] is None
+
+    outputs = uq.process_results(responses, input_samples=samples_out, chaos_results=chaos_results, param_space=space)
+    assert isinstance(outputs[0], StochasticOutput)
+    assert isinstance(outputs[1], StochasticOutput)
+    assert np.isnan(outputs[2])
+
+    # The tolerated failures do not affect the fitted expansion
+    assert outputs[1].r2 == pytest.approx(1.)
+    assert outputs[1].mean == pytest.approx(outputs[0].mean, rel=.01)
+    assert outputs[1].std == pytest.approx(outputs[0].std, rel=.01)

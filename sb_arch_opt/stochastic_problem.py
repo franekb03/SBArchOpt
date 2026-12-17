@@ -129,11 +129,12 @@ class StochasticArchOptProblem(ArchOptProblemBase):
         return list(scalars)
 
     def _print_extra_stats(self):
-        n_eval = str(self.uq_method.n_evaluations) if self.uq_method.n_evaluations else "Adaptive"
+        n_eval = self.uq_method.n_evaluations if self.uq_method.n_evaluations is not None else 'adaptive'
         print(f'stochastic           : True')
         print(f'n_stochastic_params  : {self.param_space.n_parameters}')
         print(f'uq_method            : {self.uq_method}')
-        print(f'n_uq_samples         : {self.uq_method.n_evaluations}')
+        print(f'n_uq_samples         : {n_eval}')
+        print(f'nan_tolerance_ratio  : {self.uq_method.nan_tolerance_ratio}')
         print(f'obj_scalarize        : {self.obj_scalar}')
         print(f'ieq_constr_scalarize : {self.ieq_constr_scalar}')
         print(f'eq_constr_scalarize  : {self.eq_constr_scalar}')
